@@ -831,6 +831,26 @@ async function pageA() {
       }
     }
 
+    // ---------------------------------------------------------------- 4j) saída "CABLE Input": aviso de que a voz vai junto
+    // (2026-12-12: o AMP//MIX toca a voz tratada no CABLE Input e o Discord usa o CABLE Output como microfone)
+    {
+      const keepDevs = state.audioDevices, keepHtml = $('#opt-audio').innerHTML, keepVal = $('#opt-audio').value, keepSrc = selectedSource;
+      try {
+        selectedSource = src;
+        state.audioDevices = [{ id: 'cabo', name: 'CABLE Input (VB-Audio Virtual Cable)', isDefault: false, self: false },
+          { id: 'jogo', name: 'Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)', isDefault: false, self: false }];
+        $('#opt-audio').innerHTML = '<option value="dev:cabo">x</option><option value="dev:jogo">y</option>';
+        $('#opt-audio').value = 'dev:cabo'; updateAudioNote();
+        const cabo = $('#share-note').textContent;
+        $('#opt-audio').value = 'dev:jogo'; updateAudioNote();
+        const jogo = $('#share-note').textContent;
+        check('saída "CABLE Input": avisa que a voz do microfone iria para a transmissão (outra saída não)',
+          /cabo virtual de microfone/.test(cabo) && /exceto Discord/.test(cabo) && !/cabo virtual/.test(jogo), `${cabo} | ${jogo}`);
+      } finally {
+        state.audioDevices = keepDevs; $('#opt-audio').innerHTML = keepHtml; $('#opt-audio').value = keepVal; selectedSource = keepSrc;
+      }
+    }
+
     // ---------------------------------------------------------------- 5) caneta depois de a tela sair da página
     if (meTile && meTile.el.isConnected) {
       // a janela escondida do teste não desenha quadros: o desenho do app passa a andar por temporizador

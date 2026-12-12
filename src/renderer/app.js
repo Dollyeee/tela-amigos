@@ -2695,6 +2695,10 @@ function updateAudioNote() {
       : 'O som do console chega pela entrada de som da placa: escolha "Entrada: (nome da placa)" em Áudio para os amigos ouvirem.');
   } else if (input) {
     note.textContent = `Vai o som que entra em "${input.name}". Se for o seu microfone, os amigos ouvem a sua voz também por aqui.`;
+  } else if (dev && /\bCABLE(-[A-Z])? Input\b/i.test(dev.name)) {
+    // cabo virtual de microfone (ex.: o AMP//MIX toca a voz tratada no "CABLE Input" e o Discord usa o "CABLE Output")
+    note.textContent = `Atenção: "${dev.name}" é um cabo virtual de microfone. Se o seu microfone passa por ele, a sua voz vai para a transmissão ` +
+      '(os amigos ouvem pelo Discord e de novo, atrasada, por aqui). Prefira "Todo o som do PC, exceto Discord".';
   } else if (dev && (dev.self || dev.isDefault)) {
     note.textContent = `Atenção: o som deste app (telas dos amigos) ${dev.self ? 'toca' : 'pode tocar'} em "${dev.name}" e voltaria para eles como eco. ` +
       'No Sonar/Voicemeeter, mande o Tela Amigos para outro canal (ex.: Chat ou Media) e deixe só o jogo nessa saída.';

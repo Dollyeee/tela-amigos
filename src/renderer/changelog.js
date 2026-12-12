@@ -13,6 +13,16 @@
 //   items  (opcional) lista de frases; **assim** fica em negrito
 const CHANGELOG = [
   {
+    v: '1.0.77',
+    title: 'Sua voz não vaza mais na transmissão',
+    items: [
+      '**Quem usa um programa de microfone** (como o AMP//MIX, que trata a voz e manda para o Discord por um cabo virtual): no áudio **"Todo o som do PC, exceto Discord"**, esse programa era capturado junto e os amigos ouviam a sua voz duas vezes, pelo Discord e atrasada pela transmissão. Agora ele fica de fora, igual ao Discord.',
+      'Ele também não aparece mais como opção "Só: ..." no Áudio (seria transmitir só a sua voz).',
+      'Se você escolher como Áudio uma saída **"CABLE Input"** (cabo virtual de microfone), o app avisa que a sua voz iria junto.',
+      'toddy bucha',
+    ],
+  },
+  {
     v: '1.0.76',
     title: 'Jogo Vulkan na placa NVIDIA sem tela congelada',
     items: [

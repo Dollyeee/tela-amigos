@@ -177,6 +177,26 @@ static class Program
         catch { try { SetProcessDPIAware(); } catch { } }
         // teste da ordem das placas (sem placa nenhuma, casos de mentira): imprime e sai
         if (Environment.GetCommandLineArgs().Contains("--selftest-order")) { Console.Out.WriteLine(VideoStreamer.SelfTestOrder()); return; }
+        // quem o "tudo exceto Discord" capturaria (árvores de mentira; nada de som)
+        if (Environment.GetCommandLineArgs().Contains("--selftest-audio-roots")) { Console.Out.WriteLine(AudioApps.SelfTestRoots()); return; }
+        // no PC de verdade, SEM capturar nada (só lê as sessões de áudio, como a lista de programas): --audio-roots <pid do app>
+        {
+            var al = Environment.GetCommandLineArgs();
+            int ai = Array.IndexOf(al, "--audio-roots");
+            if (ai > 0)
+            {
+                int asp = ai + 1 < al.Length && int.TryParse(al[ai + 1], out var v) ? v : 0;
+                var amap = ProcTree.Snapshot();
+                string N(IEnumerable<int> ps) => string.Join(", ", ps.Select(p => (amap.TryGetValue(p, out var i) ? i.Exe : "?") + ":" + p));
+                Console.Out.WriteLine(JsonSerializer.Serialize(new
+                {
+                    allExcept = N(AudioApps.CaptureRoots(amap, asp)),
+                    list = N(AudioApps.SessionRoots(amap, asp)),
+                    voiceApps = N(amap.Keys.Where(p => ProcTree.IsVoiceApp(p, amap))),
+                }));
+                return;
+            }
+        }
         // teste de captura com jogo: cada passo roda num processo separado (ver CaptureTest.cs)
         var cl = Environment.GetCommandLineArgs();
         if (cl.Length > 1 && cl[1] == "--captest-step") { CaptureTest.RunStepMain(cl[1..]); return; }
@@ -228,7 +248,9 @@ static class Program
                         var mode = root.GetProperty("mode").GetString();
                         int pid = root.TryGetProperty("pid", out var p) ? p.GetInt32() : 0;
                         if (mode == "app" && AudioApps.TreeHasForbidden(pid, selfPid))
-                            throw new Exception("esse programa abre o Discord/este app: escolha \"Todo o som do PC, exceto Discord\"");
+                            throw new Exception(AudioApps.IsVoiceApp(pid)
+                                ? "esse é o programa do seu microfone: capturar ele mandaria a sua voz para a transmissão"
+                                : "esse programa abre o Discord, o programa do microfone ou este app: escolha \"Todo o som do PC, exceto Discord\"");
                         string? devId = mode == "device" && root.TryGetProperty("device", out var dv) ? dv.GetString() : null;
                         if (mode == "device" && string.IsNullOrEmpty(devId)) throw new Exception("saída de som não informada");
                         mixer = devId != null
@@ -543,6 +565,14 @@ static class ProcTree
     public static bool IsDiscord(int pid, Dictionary<int, Info> map) =>
         Ancestry(pid, map).Any(p => map.TryGetValue(p, out var i) && i.Exe.StartsWith("discord"));
 
+    /// Programas de microfone: tratam a voz e tocam num cabo virtual que o Discord usa como microfone (o AMP//MIX toca no
+    /// "CABLE Input"). No "tudo exceto Discord" ele virava uma raiz capturada e a voz ia para a transmissão, atrasada, além
+    /// do Discord (2026-12-12). Ficam de fora como o Discord. (O AMP roda em 2 processos AmplificadorMic.exe, o carregador
+    /// do PyInstaller e o app; pela ancestralidade os dois contam.) O map guarda o exe em minúsculas.
+    static readonly HashSet<string> VoiceApps = new(StringComparer.OrdinalIgnoreCase) { "amplificadormic.exe" };
+    public static bool IsVoiceApp(int pid, Dictionary<int, Info> map) =>
+        Ancestry(pid, map).Any(p => map.TryGetValue(p, out var i) && VoiceApps.Contains(i.Exe));
+
     public static bool IsSelf(int pid, int selfPid, Dictionary<int, Info> map) =>
         selfPid != 0 && Ancestry(pid, map).Contains(selfPid);
 }
@@ -552,9 +582,13 @@ static class AudioApps
     /// Raízes (pid) de todos os processos com sessão de áudio em qualquer saída ativa.
     /// Remove raízes que estão dentro da árvore de outra (ex.: jogo aberto pela Steam), senão o
     /// mesmo áudio seria capturado duas vezes.
-    public static List<int> SessionRoots(Dictionary<int, ProcTree.Info> map, int selfPid = 0)
+    public static List<int> SessionRoots(Dictionary<int, ProcTree.Info> map, int selfPid = 0) =>
+        SessionRootsFrom(SessionPids(map), map, selfPid);
+
+    /// pid de cada sessão de áudio (fora os sons do sistema) em todas as saídas ativas.
+    static List<int> SessionPids(Dictionary<int, ProcTree.Info> map)
     {
-        var roots = new HashSet<int>();
+        var pids = new List<int>();
         using var en = new MMDeviceEnumerator();
         foreach (var dev in en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
         {
@@ -568,60 +602,77 @@ static class AudioApps
                     var s = sessions[i];
                     if (s.IsSystemSoundsSession) continue;
                     int pid = (int)s.GetProcessID;
-                    if (pid == 0 || !map.ContainsKey(pid)) continue;
-                    roots.Add(ProcTree.Root(pid, map));
+                    if (pid != 0 && map.ContainsKey(pid)) pids.Add(pid);
                 }
             }
             catch { /* dispositivo pode sumir durante a enumeração */ }
         }
-        // fora: raízes que CONTÊM o Discord ou este app (ex.: explorer.exe com sessão de áudio teria
-        // todos os apps abertos pelo menu Iniciar como filhos; capturá-lo levaria a voz do Discord)
-        var forbidden = map.Keys.Where(p => ProcTree.IsDiscord(p, map) || ProcTree.IsSelf(p, selfPid, map)).ToList();
-        roots.RemoveWhere(r => !ProcTree.IsDiscord(r, map) && forbidden.Any(f => f != r && ProcTree.Ancestry(f, map).Contains(r)));
+        return pids;
+    }
+
+    /// Discord, programa de microfone (ver ProcTree.IsVoiceApp) ou este app: nunca capturados, nem uma árvore que os contenha.
+    static bool Blocked(int p, int selfPid, Dictionary<int, ProcTree.Info> map) =>
+        ProcTree.IsDiscord(p, map) || ProcTree.IsVoiceApp(p, map) || ProcTree.IsSelf(p, selfPid, map);
+
+    /// (a lista de "Só: ...") Raízes das sessões, sem programa de microfone (capturar só ele seria capturar só a voz) e sem
+    /// raízes que CONTÊM o Discord, um programa de microfone ou este app (ex.: explorer.exe com sessão de áudio teria todos
+    /// os apps abertos pelo menu Iniciar como filhos; capturá-lo levaria a voz). O Discord continua na lista, marcado.
+    static List<int> SessionRootsFrom(IEnumerable<int> sessionPids, Dictionary<int, ProcTree.Info> map, int selfPid)
+    {
+        var roots = sessionPids.Where(map.ContainsKey).Select(p => ProcTree.Root(p, map)).ToHashSet();
+        var forbidden = map.Keys.Where(p => Blocked(p, selfPid, map)).ToList();
+        roots.RemoveWhere(r => ProcTree.IsVoiceApp(r, map) ||
+            (!ProcTree.IsDiscord(r, map) && forbidden.Any(f => f != r && ProcTree.Ancestry(f, map).Contains(r))));
         return roots.Where(r => !ProcTree.Ancestry(r, map).Skip(1).Any(roots.Contains)).ToList();
     }
 
-    /// A árvore deste processo contém o Discord ou este app? (não pode ser capturada inteira)
+    /// A árvore deste processo contém o Discord, um programa de microfone ou este app? (não pode ser capturada inteira)
     public static bool TreeHasForbidden(int pid, int selfPid)
     {
         var map = ProcTree.Snapshot();
-        return map.Keys.Any(p => (ProcTree.IsDiscord(p, map) || ProcTree.IsSelf(p, selfPid, map)) && ProcTree.Ancestry(p, map).Contains(pid))
+        if (ProcTree.IsVoiceApp(pid, map)) return true;
+        return map.Keys.Any(p => Blocked(p, selfPid, map) && ProcTree.Ancestry(p, map).Contains(pid))
             && !ProcTree.IsDiscord(pid, map);
     }
 
+    public static bool IsVoiceApp(int pid) => ProcTree.IsVoiceApp(pid, ProcTree.Snapshot());
+
     /// Árvores que podem ser capturadas no modo "tudo exceto Discord":
-    /// nunca uma árvore que contenha o Discord ou este app (ex.: explorer.exe com sessão de áudio
-    /// tem quase tudo como filho). Depois remove as que estão dentro de outra já capturada.
-    public static HashSet<int> CaptureRoots(Dictionary<int, ProcTree.Info> map, int selfPid)
+    /// nunca uma árvore que contenha o Discord, um programa de microfone ou este app (ex.: explorer.exe com sessão de
+    /// áudio tem quase tudo como filho). Depois remove as que estão dentro de outra já capturada.
+    public static HashSet<int> CaptureRoots(Dictionary<int, ProcTree.Info> map, int selfPid) =>
+        CaptureRootsFrom(SessionPids(map), map, selfPid);
+
+    static HashSet<int> CaptureRootsFrom(IEnumerable<int> sessionPids, Dictionary<int, ProcTree.Info> map, int selfPid)
     {
-        var roots = new HashSet<int>();
-        using (var en = new MMDeviceEnumerator())
-        {
-            foreach (var dev in en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-            {
-                try
-                {
-                    var mgr = dev.AudioSessionManager;
-                    mgr.RefreshSessions();
-                    var sessions = mgr.Sessions;
-                    for (int i = 0; i < sessions.Count; i++)
-                    {
-                        var s = sessions[i];
-                        if (s.IsSystemSoundsSession) continue;
-                        int pid = (int)s.GetProcessID;
-                        if (pid != 0 && map.ContainsKey(pid)) roots.Add(ProcTree.Root(pid, map));
-                    }
-                }
-                catch { }
-            }
-        }
-        // processos proibidos: Discord e este app (e todos os filhos deles)
-        var forbidden = map.Keys.Where(p => ProcTree.IsDiscord(p, map) || ProcTree.IsSelf(p, selfPid, map)).ToList();
-        var safe = roots.Where(r =>
-                !ProcTree.IsDiscord(r, map) && !ProcTree.IsSelf(r, selfPid, map) &&
-                !forbidden.Any(f => ProcTree.Ancestry(f, map).Contains(r)))
-            .ToHashSet();
+        var roots = sessionPids.Where(map.ContainsKey).Select(p => ProcTree.Root(p, map)).ToHashSet();
+        // processos proibidos (e todos os filhos deles)
+        var forbidden = map.Keys.Where(p => Blocked(p, selfPid, map)).ToList();
+        var safe = roots.Where(r => !Blocked(r, selfPid, map) && !forbidden.Any(f => ProcTree.Ancestry(f, map).Contains(r))).ToHashSet();
         return safe.Where(r => !ProcTree.Ancestry(r, map).Skip(1).Any(safe.Contains)).ToHashSet();
+    }
+
+    /// Teste (AudioHelper.exe --selftest-audio-roots): árvores de mentira, sem som nenhum; imprime JSON.
+    public static string SelfTestRoots()
+    {
+        // 4 explorer, 10/11 AMP (carregador e app, filhos do explorer), 20 jogo (filho do explorer), 30/31 Discord,
+        // 40 Spotify (fora do explorer), 50 este app (Tela Amigos), 51 o AudioHelper dele
+        var map = new Dictionary<int, ProcTree.Info>
+        {
+            [4] = new(1, "explorer.exe"), [10] = new(4, "amplificadormic.exe"), [11] = new(10, "amplificadormic.exe"),
+            [20] = new(4, "jogo.exe"), [30] = new(1, "discord.exe"), [31] = new(30, "discord.exe"),
+            [40] = new(1, "spotify.exe"), [50] = new(1, "tela amigos.exe"), [51] = new(50, "audiohelper.exe"),
+        };
+        string Names(IEnumerable<int> pids) => string.Join(",", pids.OrderBy(p => p).Select(p => map[p].Exe + ":" + p));
+        var sessions = new[] { 4, 11, 20, 31, 40, 51 }; // o AMP toca no CABLE Input (sessão no app, pid 11)
+        return System.Text.Json.JsonSerializer.Serialize(new
+        {
+            capture = Names(CaptureRootsFrom(sessions, map, 50)),
+            list = Names(SessionRootsFrom(sessions, map, 50)),
+            // o AMP fora do explorer (aberto pelo atalho de outro programa): também fora
+            captureAmpAlone = Names(CaptureRootsFrom(new[] { 11, 40 }, new Dictionary<int, ProcTree.Info>(map) { [10] = new(1, "amplificadormic.exe") }, 50)),
+            voice = new[] { 10, 11, 4, 20 }.Select(p => ProcTree.IsVoiceApp(p, map)),
+        });
     }
 
     /// Saídas de som ativas (alto-falante, fone, canais virtuais do Sonar/Voicemeeter...).

@@ -88,7 +88,13 @@ direto entre os PCs pela internet; só as mensagens de conexão passam pelo serv
 - **Volume**: rodinha do mouse sobre a tela; vai até **300%** (acima de 100% fica laranja; duplo clique no controle volta a 100%); lembrado por amigo; as telas abrem mutadas.
 - **Nivelar volume das telas** (Opções, ligado por padrão): aumenta sozinho quem está baixo (até 4x), sem abaixar ninguém; um limitador evita estourar.
 - **Ocultar** a tela de alguém para de receber o vídeo/áudio dela.
-- **Áudio**: "Todo o som do PC, exceto Discord" ou "Só: <app>". O som deste app nunca é reenviado.
+- **Áudio**: "Todo o som do PC, exceto Discord" ou "Só: <app>". O som deste app nunca é reenviado. Programas de
+  microfone (hoje o AmplificadorMic.exe do AMP//MIX, lista `VoiceApps` em `audio-helper/Program.cs`) ficam de fora como
+  o Discord (v1.0.77): ele toca a voz tratada no "CABLE Input" e era capturado no "exceto Discord", e a voz ia para a
+  transmissão. Nem ele nem uma árvore que o contenha (o explorer.exe que o abriu) são capturados, e ele não aparece no
+  "Só: ...". Escolher uma saída "CABLE Input" em Áudio mostra um aviso. Conferir sem capturar nada:
+  `AudioHelper.exe --audio-roots <pid do app>` (no PC de verdade) e `--selftest-audio-roots` (árvores de mentira).
+  Os clipes (áudio do PC inteiro) ainda incluem o programa de microfone.
 - Sala resistente a quedas: reconecta sozinha sem derrubar as telas.
 - **Câmera** estilo streamer: com tela + câmera, a câmera fica no canto da imagem.
 - **Sobreposição**: janelinha da tela de um amigo sempre por cima do jogo; "Travar" deixa o mouse atravessar.
