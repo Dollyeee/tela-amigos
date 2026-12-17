@@ -6,6 +6,9 @@ const MAX_MEMBERS = 12;
 const GRACE_MS = 20000;            // quem cai tem 20 s para voltar sem os outros perceberem
 const IDLE_MS = 30000;             // sem nenhuma mensagem (o app manda ping a cada 5 s): desconecta
 const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
+// Sites que podem entrar na sala pelo navegador: só a página "Assistir no celular" (docs/assistir/, no GitHub Pages do
+// Tela Amigos) e, para o teste automático, uma página aberta no próprio PC. Qualquer outro site continua de fora.
+const WEB_ORIGINS = /^(https:\/\/dollyeee\.github\.io|http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?)$/;
 const STUN = [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.l.google.com:19302' }];
 // Servidor de vídeo (Cloudflare Realtime SFU): quem transmite manda uma vez só e o servidor
 // repassa para cada amigo. A chave (SFU_APP_TOKEN) fica só aqui; o app pede cada operação pela sala.
@@ -25,8 +28,8 @@ export default {
     const code = m[1].toUpperCase();
     if (!CODE_RE.test(code)) return json({ error: 'código inválido' }, 400);
     if (req.headers.get('Upgrade') === 'websocket') {
-      // só o app (página file://) ou clientes sem Origin; um site aberto no navegador não entra
-      const origin = req.headers.get('Origin');
+      // só o app (página file://), clientes sem Origin e a página do celular (WEB_ORIGINS); outro site não entra
+      const origin = WEB_ORIGINS.test(req.headers.get('Origin') || '') ? null : req.headers.get('Origin');
       if (origin && origin !== 'file://' && origin !== 'null') return json({ error: 'proibido' }, 403);
     }
     return env.ROOMS.get(env.ROOMS.idFromName(code)).fetch(req);

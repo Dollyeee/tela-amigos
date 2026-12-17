@@ -25,12 +25,16 @@ try { run(`node scripts/news-test.js${process.argv.includes('--no-notes') ? '' :
   process.exit(1);
 }
 
+// a página "Assistir no celular" (docs/assistir) usa cópias do sdp.js e do sfu.js do app: atualiza antes de testar e publicar
+run('node scripts/web-sync.js');
+
 // depois: compila o helper e roda o teste automático (duas cópias do app conectando e
 // transmitindo). Se falhar, nada é publicado. "--skip-test" pula (só em emergência).
 run('npm run build:helper');
 if (!process.argv.includes('--skip-test')) {
   // (primeiro o controle de bitrate numa rede simulada: é rápido e não abre o app)
-  try { run('node scripts/netctl-test.js'); run('node scripts/smoke-test.js'); } catch {
+  // (por último a página "Assistir no celular": ela fala o mesmo protocolo do app e quebra junto se ele mudar)
+  try { run('node scripts/netctl-test.js'); run('node scripts/smoke-test.js'); run('node scripts/web-test.js'); } catch {
     console.error('\nO teste automático falhou: versão NÃO publicada.');
     process.exit(1);
   }

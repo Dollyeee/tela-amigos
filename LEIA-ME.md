@@ -23,6 +23,15 @@ Depois disso o app **se atualiza sozinho** (ou clique em "Procurar atualização
 (aparece no topo da sala, clique para copiar). Os outros digitam o código no campo de entrar. O vídeo vai
 direto entre os PCs pela internet; só as mensagens de conexão passam pelo servidor.
 
+**Assistir pelo celular (v1.0.78):** numa sala online, **Assistir no celular** (na lateral) copia o link
+`https://dollyeee.github.io/tela-amigos/assistir/#CODIGO`. Quem abre no navegador do celular entra na sala só
+para assistir, sem instalar nada: vê a tela e a câmera de quem transmite, ouve o som, usa o chat, os emotes e o
+"todo mundo pronto?". Aparece na sala com 📱 no nome. A **economia de dados** vem ligada (540p, no máximo
+~1,1 GB por hora); no Wi-Fi dá para trocar para a qualidade máxima. A página fica em `docs/assistir/` (GitHub Pages),
+conversa com o mesmo servidor das salas online (que só aceita esse site, além do app) e usa as mesmas trocas
+do app (`sdp.js` e `sfu.js` são copiados de `src/renderer` por `node scripts/web-sync.js`, que o release roda).
+O link colado no campo de entrar do app também funciona (o app tira o código dele).
+
 ## Recursos
 - **Captura nativa 60 fps** (H.264 na placa de vídeo) que se adapta à rede;
   "Nativa direta" para rede perfeita; "Chromium" para compatibilidade.
@@ -219,6 +228,12 @@ Testes (todos sem som; duas cópias escondidas do app na porta 47911, um de cada
   registro de falhas do Windows com um XML de exemplo;
 - `node scripts/direct-test.js [H264|HEVC|AV1]` – "Nativa direta" com o helper de verdade, quadro a quadro; no fim
   confere a versão leve (o segundo encoder) e a volta para a cheia.
+- `node scripts/web-test.js` – a página "Assistir no celular" de ponta a ponta: um servidor de sala de mentira (as mesmas
+  regras do servidor de verdade, inclusive quais sites podem entrar), o site num servidor local, uma cópia do app
+  transmitindo uma tela sintética e a página aberta num Electron sem o app (`scripts/web-phone.js`, janela escondida
+  do tamanho de um celular, som mudo). Confere entrar pelo link, economia de dados, qualidade máxima, chat, emote,
+  "todo mundo pronto?", diagnóstico, refazer a conexão, segundo plano e sair. `TELA_WEB_SHOTS=<pasta>` tira fotos
+  da página em cada etapa.
 - `node scripts/theme-shots.js [tema ...]` – fotografa os temas no app de verdade com a janela escondida: uma sala de
   mentira com três "amigos" (sem vídeo, som nem placa de vídeo), cerca de 20 cenas por tema, em `design/capturas/`
   (`--size=900x560` muda o tamanho da janela). `node_modules/electron/dist/electron.exe scripts/fx-shots.js [tema ...]`

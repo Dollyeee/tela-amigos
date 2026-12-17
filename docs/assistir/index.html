@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Assistir · Tela Amigos</title>
+<meta name="description" content="Assista pelo celular as telas que seus amigos transmitem no Tela Amigos.">
+<meta name="theme-color" content="#0d0c14">
+<meta name="robots" content="noindex">
+<link rel="icon" href="../assets/favicon.png">
+<link rel="apple-touch-icon" href="../assets/icone.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700;800&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="viewer.css?v=1">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-som" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 8.8a4.6 4.6 0 0 1 0 6.4M18.2 6.2a8.4 8.4 0 0 1 0 11.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-mudo" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M16 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-cheia" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-qualidade" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="i-enviar" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z" fill="currentColor"/></symbol>
+  <symbol id="i-sair" viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M9 8l-4 4 4 4M5 12h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+
+<!-- ============================== entrada ============================== -->
+<main id="entrada">
+  <div class="entrada-miolo">
+    <a class="marca" href="../"><img src="../assets/icone.png" alt="">Tela Amigos</a>
+    <h1>Assista a tela dos amigos <em>pelo celular</em></h1>
+    <p class="lead">Entre com o código da sala online e veja quem está transmitindo. Daqui você só assiste: para transmitir, use o app no PC.</p>
+
+    <form id="form-entrar" class="cartao" autocomplete="off" novalidate>
+      <label class="campo">
+        <span>Seu nome</span>
+        <input id="nome" maxlength="24" placeholder="Como os amigos te chamam" autocomplete="nickname" enterkeyhint="next">
+      </label>
+      <label class="campo">
+        <span>Código da sala</span>
+        <input id="codigo" class="codigo" maxlength="6" placeholder="ABC234" inputmode="text" autocapitalize="characters" spellcheck="false" enterkeyhint="go">
+        <small>São 6 letras e números. Fica no topo do app de quem está na sala, ao lado de "Sala online".</small>
+      </label>
+      <button id="btn-entrar" class="botao forte" type="submit">Entrar e assistir</button>
+      <p id="erro-entrada" class="erro" role="alert"></p>
+    </form>
+
+    <ul class="notas">
+      <li><b>Economia de dados</b> já vem ligada: a imagem chega em 540p e gasta no máximo 1,1 GB por hora (menos com a tela parada).</li>
+      <li>Funciona só nas <b>salas online</b> (as que têm código). Salas pelo Radmin não abrem no celular.</li>
+      <li>Para abrir mais rápido da próxima vez, adicione esta página à tela inicial.</li>
+    </ul>
+  </div>
+</main>
+
+<!-- ============================== sala ============================== -->
+<main id="sala" hidden>
+  <header class="barra">
+    <img class="barra-logo" src="../assets/icone.png" alt="">
+    <button id="btn-codigo" class="chip-sala" type="button" title="Copiar o link desta sala"><span class="k">Sala</span> <span id="sala-codigo" class="v">------</span></button>
+    <span id="contagem-pessoas" class="pessoas"></span>
+    <button id="btn-sair" class="botao-icone" type="button" aria-label="Sair da sala"><svg><use href="#i-sair"/></svg></button>
+  </header>
+
+  <section id="palco" class="palco" aria-label="Tela do amigo">
+    <div id="tela" class="tela">
+      <video id="video" playsinline autoplay muted></video>
+      <video id="cam" class="cam" playsinline autoplay muted hidden></video>
+      <div id="tela-status" class="tela-status"></div>
+      <div id="reacoes" class="reacoes" aria-hidden="true"></div>
+      <div id="controles" class="controles">
+        <div class="ctl-topo">
+          <span id="quem" class="quem"><i class="ao-vivo"></i><b id="quem-nome"></b><small id="quem-fonte"></small></span>
+          <button id="btn-stats" class="selo-q" type="button" aria-label="Detalhes da imagem"><span id="q-texto">—</span></button>
+        </div>
+        <div class="ctl-baixo">
+          <button id="btn-som" class="botao-icone" type="button" aria-label="Ligar o som"><svg><use href="#i-mudo"/></svg></button>
+          <button id="btn-qualidade" class="botao-texto" type="button"><svg><use href="#i-qualidade"/></svg><span id="qualidade-nome">Economia</span></button>
+          <button id="btn-cheia" class="botao-icone" type="button" aria-label="Tela cheia"><svg><use href="#i-cheia"/></svg></button>
+        </div>
+      </div>
+      <button id="ativar-som" class="ativar-som" type="button" hidden><svg><use href="#i-som"/></svg>Toque para ouvir</button>
+      <div id="stats" class="stats" hidden></div>
+    </div>
+    <div id="vazio" class="vazio">
+      <div class="vazio-icone" aria-hidden="true"><span></span><span></span><span></span></div>
+      <p id="vazio-titulo">Ninguém está transmitindo agora</p>
+      <small id="vazio-texto">Quando alguém começar, a tela aparece aqui sozinha.</small>
+    </div>
+  </section>
+
+  <nav id="amigos" class="amigos" aria-label="Quem está na sala"></nav>
+
+  <section id="conversa" class="conversa" aria-label="Chat da sala">
+    <div id="chat-log" class="chat-log" aria-live="polite"></div>
+    <div class="emotes" id="emotes"></div>
+    <form id="form-chat" class="chat-form" autocomplete="off">
+      <input id="chat-texto" maxlength="300" placeholder="Mensagem para a sala" enterkeyhint="send">
+      <button class="botao-icone forte" type="submit" aria-label="Enviar"><svg><use href="#i-enviar"/></svg></button>
+    </form>
+  </section>
+</main>
+
+<div id="pronto" class="pronto" hidden>
+  <p id="pronto-texto"></p>
+  <small id="pronto-lista"></small>
+  <button id="btn-pronto" class="botao forte mini" type="button">Pronto!</button>
+</div>
+<div id="contagem" class="contagem" hidden></div>
+<div id="reconectando" class="reconectando" hidden>Reconectando à sala…</div>
+<div id="avisos" class="avisos" aria-live="polite"></div>
+
+<script src="sdp.js?v=1"></script>
+<script src="sfu.js?v=1"></script>
+<script src="viewer.js?v=1"></script>
+</body>
+</html>

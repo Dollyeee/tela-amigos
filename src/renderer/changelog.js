@@ -13,6 +13,18 @@
 //   items  (opcional) lista de frases; **assim** fica em negrito
 const CHANGELOG = [
   {
+    v: '1.0.78',
+    title: 'Assistir pelo celular',
+    items: [
+      '**Amigo sem PC por perto pode assistir pelo celular**, sem instalar nada: numa sala online, clique em **Assistir no celular** na lateral e mande o link copiado. Ele abre no navegador do celular, digita o nome e entra só para assistir.',
+      'No celular dá para ver a tela e a câmera de quem transmite, ouvir o som, conversar no chat, mandar emote e responder ao "todo mundo pronto?". Ele aparece na sala com um 📱 no nome.',
+      'A **economia de dados** já vem ligada no celular: a imagem chega em 540p, gastando no máximo 1,1 GB por hora. No Wi-Fi dá para trocar para a qualidade máxima.',
+      'Funciona só nas **salas online** (as do código de 6 letras). O celular não transmite: para mostrar a sua tela, continua sendo pelo app no PC.',
+      'Dica: no celular, use **Adicionar à tela inicial** no menu do navegador para abrir como um app.',
+      'toddy bucha',
+    ],
+  },
+  {
     v: '1.0.77',
     title: 'Sua voz não vaza mais na transmissão',
     items: [

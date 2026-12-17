@@ -15,6 +15,9 @@ let ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }]; // a sala online m
 // Entra-se com um código de 6 letras/números em vez do IP do Radmin.
 const ONLINE_SERVER_DEFAULT = 'wss://tela-amigos.telaamigos-dolle.workers.dev';
 function onlineServer() { return (localStorage.getItem('onlineServer') || ONLINE_SERVER_DEFAULT).replace(/\/+$/, ''); }
+// página "Assistir no celular" (docs/assistir/ no site): entra na sala online pelo navegador, só para assistir
+const PHONE_PAGE = 'https://dollyeee.github.io/tela-amigos/assistir/';
+function phoneLink(code) { return `${PHONE_PAGE}#${String(code).toUpperCase()}`; }
 const ONLINE_CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
 function isOnlineCode(s) { return ONLINE_CODE_RE.test(String(s || '').toUpperCase()); }
 function newOnlineCode() {
@@ -594,6 +597,9 @@ async function initLobby() {
   $('#btn-join').onclick = () => {
     if (!checkName()) return;
     let ip = $('#host-ip').value.trim();
+    // colou o link do "Assistir no celular" (…/assistir/#ABC234): vale o código do fim
+    const fromLink = /\/assistir\/?#([A-Za-z0-9]{6})\s*$/.exec(ip);
+    if (fromLink && isOnlineCode(fromLink[1])) { ip = fromLink[1]; $('#host-ip').value = ip.toUpperCase(); }
     if (isOnlineCode(ip)) {
       ip = ip.toUpperCase();
       if (!onlineServer()) return showLobbyError('Sala online ainda não está disponível nesta versão.');
@@ -1105,6 +1111,7 @@ function onRelay(from, data) {
         peer.audioWhy = String(data.audioWhy || '').slice(0, 200);
         peer.h265 = !!data.h265;
         peer.av1 = !!data.av1;
+        peer.mobile = !!data.mobile; // a página "Assistir no celular" (só assiste)
         // "Nativa direta" em AV1/H.265 e entrou alguém que não decodifica: troca de codec
         const dc = state.share && state.share.direct ? state.share.codec : null;
         if ((dc === 'hevc' && !peer.h265) || (dc === 'av1' && !peer.av1)) restartDirectCodec(peer.name, dc);
@@ -1150,6 +1157,9 @@ function onRelay(from, data) {
     case 'want':
       peer.theyWant = data.level;
       peer.theyWantH = Number(data.maxH) > 0 ? Number(data.maxH) : 0; // resolução que ele escolheu (0 = original)
+      // celular com a economia de dados (página "Assistir no celular"): teto de bitrate e de quadros para ele
+      peer.theyWantKbps = Number(data.kbps) > 0 ? Math.max(300, Number(data.kbps)) : 0;
+      peer.theyWantFps = Number(data.fps) > 0 ? Math.max(5, Number(data.fps)) : 0;
       applySendParams(peer);
       refreshBudget();
       break;
@@ -2222,6 +2232,10 @@ async function doApplySendParams(peer) {
       enc.maxBitrate = capBitrateForHeight(perPeerMbps(s.bitrate, peer), peer.theyWantH) * 1e6;
       enc.maxFramerate = Number(s.fps);
     }
+    // o celular pediu economia de dados: no máximo o bitrate e os quadros que ele pediu (na "Nativa direta" ele já
+    // recebe a versão leve, porque pede 480 linhas)
+    if (!native && peer.theyWantKbps) enc.maxBitrate = Math.min(enc.maxBitrate, peer.theyWantKbps * 1000);
+    if (!native && peer.theyWantFps) enc.maxFramerate = Math.min(enc.maxFramerate, peer.theyWantFps);
     enc.priority = 'high';
     enc.networkPriority = 'high';
     params.degradationPreference = native || s.mode === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
@@ -2275,7 +2289,8 @@ function markWeak(peer, now = Date.now()) {
 const DEFAULT_UPLOAD_MBPS = 60;
 function uploadBudgetMbps() { return Number(state.settings.uploadMbps) || DEFAULT_UPLOAD_MBPS; }
 function fullViewers() {
-  return [...state.peers.values()].filter((p) => p.theyWant !== 'off' && p.theyWant !== 'thumb' && p.pc.connectionState !== 'closed').length;
+  // (o celular na economia de dados leva no máximo o teto que pediu: não divide o upload com os outros)
+  return [...state.peers.values()].filter((p) => p.theyWant !== 'off' && p.theyWant !== 'thumb' && !p.theyWantKbps && p.pc.connectionState !== 'closed').length;
 }
 // bitrate (Mb/s) que cada amigo recebe agora. Com "peer": também respeita o que foi medido
 // até ele (às vezes a rede de um amigo é pior que a dos outros)
@@ -2363,6 +2378,7 @@ async function outboundBytes(peer) {
 }
 async function autoMeasure(peer) {
   if (!state.peers.has(peer.id) || !peer.dc || peer.dc.readyState !== 'open') return;
+  if (peer.mobile) return; // celular (só assiste): a medição gastaria o plano de dados dele à toa
   // "Testar conexão" rodando: usa o mesmo canal; tenta de novo depois
   if (state.netTesting) { setTimeout(() => scheduleAutoMeasure(peer), 15000); return; }
   const prev = autoMeasured.get(peer.name);
@@ -6976,6 +6992,11 @@ function initRoomUi() {
   $('#btn-copy-ip').onclick = () => {
     window.native.copy(state.hostIp);
     toast(isOnlineCode(state.hostIp) ? 'Código copiado. Os amigos entram com ele (não precisa de Radmin).' : 'IP copiado. Mande para os amigos.');
+  };
+  $('#btn-phone').onclick = () => {
+    if (!isOnlineCode(state.hostIp)) { toast('O celular só entra em sala online (as que têm código de 6 letras). Crie uma sala online para assistir pelo celular.', 'error'); return; }
+    window.native.copy(phoneLink(state.hostIp));
+    toast('Link copiado. Quem abrir no celular entra nesta sala só para assistir (sem instalar nada).');
   };
 
   window.addEventListener('resize', () => render());
