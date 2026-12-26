@@ -78,16 +78,32 @@ sealed unsafe class VideoStreamer : IDisposable
     ID3D11DeviceContext context = null!;
     ID3D11VideoDevice videoDevice = null!;
     ID3D11VideoContext videoContext = null!;
-    readonly object gpuLock = new();
+    readonly object gpuLock; // (a versão leve usa a mesma trava da principal: as duas dividem a placa e a imagem)
 
     // captura
     GraphicsCaptureItem item = null!;
     Direct3D11CaptureFramePool framePool = null!;
+    // Cópias da tela na fila do Windows, do tamanho da captura (em 4K, 32 MB cada; em HDR, 64 MB). Cada imagem é
+    // convertida e devolvida na hora, então uma basta. Eram três. Medido em 2026-12-26 com a placa a 94-99%, 1 contra 2:
+    // mesmo ritmo, nenhum quadro perdido e nenhuma imagem rasgada (também em HDR, no jeito antigo e com a janela mudando
+    // de tamanho).
+    // TELA_TEST_POOL: outro número, para comparar nas medições.
+    static readonly int PoolBuffers = int.TryParse(Environment.GetEnvironmentVariable("TELA_TEST_POOL"), out var pb) && pb is >= 1 and <= 6 ? pb : 1;
     GraphicsCaptureSession session = null!;
     IDirect3DDevice winrtDevice = null!;
     Windows.Graphics.SizeInt32 poolSize;
-    ID3D11Texture2D? latest;            // última tela capturada (BGRA)
-    int latestW, latestH;               // tamanho da textura
+    // A imagem que chega é convertida NA HORA para `image` (NV12, já no tamanho da transmissão) e devolvida ao Windows. Antes
+    // ficava guardada uma cópia dela em tamanho cheio (em 4K, 32 MB da placa; em HDR, 64 MB) para converter depois.
+    ID3D11Texture2D? image;             // última imagem, pronta para o encoder (a versão leve também sai dela)
+    ID3D11VideoProcessorOutputView? imageOut;
+    bool imageReady;
+    // Cópia da tela inteira, só quando a conversão tem de ser a cada quadro: na duplicação da área de trabalho (o mouse é
+    // desenhado por cima e o recorte segue a janela) ou se a placa não aceitar converter direto da captura (keepFrames).
+    ID3D11Texture2D? latest;
+    bool latestKept;                    // a captura atual usa a cópia acima
+    bool keepFrames = Environment.GetEnvironmentVariable("TELA_KEEP_FRAMES") == "1";
+    int latestW, latestH;               // tamanho da captura
+    Format latestFormat;
     int contentW, contentH;             // área útil (janela pode ser menor que a textura)
     VideoTarget? tgt;                   // alvo atual (com o recorte de área, se houver)
     long capturedFrames;
@@ -119,7 +135,12 @@ sealed unsafe class VideoStreamer : IDisposable
     ID3D11VideoProcessorEnumerator? vpEnum;
     ID3D11VideoProcessor? vp;
     ID3D11VideoProcessorInputView? vpIn;
+    // Texturas de entrada do encoder. Quase sempre só uma ou duas estão em uso: começa com 3 e cria mais (até 6, uma por
+    // vez) só quando o encoder atrasa e segura as que existem. Antes eram sempre 6 (em 4K, 12 MB da placa cada uma).
     const int Ring = 6;
+    static readonly int RingStart = int.TryParse(Environment.GetEnvironmentVariable("TELA_TEST_RING"), out var rs) ? Math.Clamp(rs, 3, Ring) : 3;
+    int ringN = RingStart;  // quantas existem agora
+    int ringMax = Ring;     // desce se a placa recusar mais uma (sem memória): segue com as que tem
     readonly ID3D11Texture2D[] nv12 = new ID3D11Texture2D[Ring];
     readonly ID3D11VideoProcessorOutputView[] vpOut = new ID3D11VideoProcessorOutputView[Ring];
     int ringIndex;
@@ -136,6 +157,7 @@ sealed unsafe class VideoStreamer : IDisposable
     // HDR
     bool hdr;
     HdrToneMapper? toneMapper;
+    long toneMappedAt = -1;             // capturedFrames da última conversão HDR -> SDR
     DirectXPixelFormat poolFormat = DirectXPixelFormat.B8G8R8A8UIntNormalized;
     volatile bool forceKey = true;
     volatile bool running;
@@ -160,18 +182,33 @@ sealed unsafe class VideoStreamer : IDisposable
     public string Codec => codec;
     string CodecLabel => av1 ? "AV1" : hevc ? "H.265" : "H.264";
 
-    public VideoStreamer(int fps, int bitrateKbps, string codec = "h264", bool light = false)
+    public VideoStreamer(int fps, int bitrateKbps, string codec = "h264")
     {
         this.fps = fps;
         this.bitrateKbps = bitrateKbps;
         this.codec = codec == "hevc" || codec == "av1" ? codec : "h264";
-        this.light = light;
+        gpuLock = new();
     }
 
-    // Versão leve (a 2ª qualidade da "Nativa direta", para miniaturas e amigos de rede fraca): uma segunda captura e um
-    // segundo encoder, menores. Os quadros saem como pacote 5 (o principal é o 3); avisos e estatísticas ficam por
-    // conta da principal, e uma falha aqui não derruba a transmissão (vira "video-light-error").
-    readonly bool light;
+    /// Versão leve (2ª qualidade) da transmissão `main`: sem captura própria, ver StartLight.
+    public VideoStreamer(VideoStreamer main, int fps, int bitrateKbps)
+    {
+        this.main = main;
+        this.fps = fps;
+        this.bitrateKbps = bitrateKbps;
+        codec = main.codec;
+        gpuLock = main.gpuLock;
+    }
+
+    // Versão leve (a 2ª qualidade da "Nativa direta", para miniaturas e amigos de rede fraca): um segundo encoder, menor,
+    // que reduz a MESMA imagem que a principal já converteu (`image`). Antes ela abria outra captura completa da
+    // tela, com as mesmas cópias em tamanho cheio (uns 130 MB de memória da placa em 4K) só para gerar 540 linhas.
+    // Os quadros saem como pacote 5 (o principal é o 3); avisos e estatísticas ficam por conta da principal, e uma falha
+    // aqui não derruba a transmissão (vira "video-light-error").
+    readonly VideoStreamer? main;
+    bool light => main != null;
+    VideoStreamer Source => main ?? this;   // de quem é a imagem capturada
+    int encoderIndex;                       // encoder usado (posição na lista do Windows)
     byte PacketType => light ? (byte)5 : (byte)3;
     void Say(object msg) { if (!light) Program.SendJson(msg); }
     Action? droppedHandler;
@@ -197,9 +234,10 @@ sealed unsafe class VideoStreamer : IDisposable
                     throw new Exception("falha simulada (teste)");
                 StartWith(encIndex, adapter, target, maxW, maxH);
                 AdapterName = adapter.Desc;
+                encoderIndex = encIndex;
                 // só agora (o diagnóstico cria instâncias temporárias que não podem roubar o aviso)
                 droppedHandler = () => { dropUntilKey = true; forceKey = true; };
-                if (light) Program.OnVideoDroppedLight = droppedHandler; else Program.OnVideoDropped = droppedHandler;
+                Program.OnVideoDropped = droppedHandler;
                 // (com o motivo de cada tentativa que falhou: antes o diagnóstico só dizia o número da que deu certo)
                 if (errors.Count > 0)
                 {
@@ -216,6 +254,30 @@ sealed unsafe class VideoStreamer : IDisposable
             }
         }
         throw new Exception(string.Join(" | ", errors));
+    }
+
+    /// Liga a versão leve em cima da captura da principal: a mesma placa, a mesma imagem e um encoder menor.
+    public void StartLight(int maxW, int maxH)
+    {
+        var m = main ?? throw new Exception("sem transmissão principal");
+        lock (gpuLock)
+        {
+            if (!m.running || m.device == null) throw new Exception("a captura não está ligada");
+            // referências próprias: a principal pode ser desligada antes desta
+            device = m.device.QueryInterface<ID3D11Device>();
+            context = m.context.QueryInterface<ID3D11DeviceContext>();
+            videoDevice = m.videoDevice.QueryInterface<ID3D11VideoDevice>();
+            videoContext = m.videoContext.QueryInterface<ID3D11VideoContext>();
+        }
+        AdapterName = m.AdapterName;
+        // a mesma proporção da principal (se a janela mudou de tamanho, as faixas pretas ficam iguais nas duas)
+        double scale = Math.Min(1.0, Math.Min((double)maxW / m.Width, (double)maxH / m.Height));
+        Width = Math.Max(64, (int)(m.Width * scale) & ~1);
+        Height = Math.Max(64, (int)(m.Height * scale) & ~1);
+        Step("criar texturas de conversão", CreateOutputTextures);
+        StartEncoder(OpenEncoder(m.encoderIndex));
+        droppedHandler = () => { dropUntilKey = true; forceKey = true; };
+        Program.OnVideoDroppedLight = droppedHandler;
     }
 
     /// Diagnóstico: placas, encoders e a ordem em que seriam tentados.
@@ -257,6 +319,13 @@ sealed unsafe class VideoStreamer : IDisposable
             }
         }
         return list;
+    }
+
+    /// A placa com mais memória própria (para o "Uso do PC").
+    public static (long Luid, string? Name, double Vram) MainCard()
+    {
+        var a = ListAdapters().OrderByDescending(x => x.Vram).FirstOrDefault();
+        return a == null ? (0, null, 0) : (a.Luid, a.Desc, a.Vram);
     }
 
     List<EncoderInfo> ListEncoders()
@@ -390,7 +459,8 @@ sealed unsafe class VideoStreamer : IDisposable
         });
     }
 
-    void StartWith(int encIndex, AdapterInfo adapter, VideoTarget target, int maxW, int maxH)
+    /// Pega o encoder na posição `encIndex` da lista do Windows (ainda sem ligar).
+    IMFActivate OpenEncoder(int encIndex)
     {
         IMFActivate activate = null!;
         Step($"abrir o encoder {CodecLabel}", () =>
@@ -409,6 +479,12 @@ sealed unsafe class VideoStreamer : IDisposable
             Marshal.FreeCoTaskMem(arr);
             if (activate == null) throw new Exception("encoder sumiu da lista");
         });
+        return activate;
+    }
+
+    void StartWith(int encIndex, AdapterInfo adapter, VideoTarget target, int maxW, int maxH)
+    {
+        var activate = OpenEncoder(encIndex);
         try
         {
             Step($"abrir a placa de vídeo ({adapter.Desc})", () => CreateDevice(adapter.Luid));
@@ -429,6 +505,12 @@ sealed unsafe class VideoStreamer : IDisposable
             try { activate.Dispose(); } catch { }
             throw;
         }
+        StartEncoder(activate);
+    }
+
+    /// Configura o encoder e liga as duas threads (a que entrega quadros e a que recebe o vídeo pronto).
+    void StartEncoder(IMFActivate activate)
+    {
         Step("configurar o encoder da placa de vídeo (se estiver no limite de sessões de codificação, " +
              "feche OBS, gravação da NVIDIA ou outros apps que gravam a tela)", () => CreateEncoder(activate));
 
@@ -517,9 +599,11 @@ sealed unsafe class VideoStreamer : IDisposable
         hdr = false;
         try
         {
-            if (HdrInfo.IsHdr(hmon, out var monName) && Environment.GetEnvironmentVariable("TELA_NO_HDR") != "1")
+            // (teste: TELA_TEST_HDR=1 usa o caminho do HDR num monitor comum; as cores têm de sair iguais)
+            bool testHdr = Environment.GetEnvironmentVariable("TELA_TEST_HDR") == "1";
+            if ((HdrInfo.IsHdr(hmon, out var monName) || testHdr) && Environment.GetEnvironmentVariable("TELA_NO_HDR") != "1")
             {
-                float white = HdrInfo.SdrWhiteScale(monName);
+                float white = testHdr ? 1f : HdrInfo.SdrWhiteScale(monName);
                 toneMapper = new HdrToneMapper(device, context, white);
                 hdr = true;
                 Say(new { type = "video-hdr", sdrWhiteNits = Math.Round(white * 80) });
@@ -606,15 +690,23 @@ sealed unsafe class VideoStreamer : IDisposable
         if (useDd) ReleaseDd(); else StopWgcOnly();
     }
 
-    void StopWgcOnly()
+    void StopWgcOnly() => CloseWgc();
+
+    void CloseWgc()
     {
         try { if (framePool != null) framePool.FrameArrived -= OnFrameArrived; } catch { }
         try { if (closedItem != null) closedItem.Closed -= OnItemClosed; } catch { }
-        closedItem = null;
         try { session?.Dispose(); } catch { }
         try { framePool?.Dispose(); } catch { }
-        session = null!; framePool = null!; item = null!;
+        // solta já as referências do .NET, senão a memória da placa espera o recolhimento de lixo. (Mesmo assim o Windows fica com
+        // UMA textura do tamanho da tela a cada captura de janela, até o auxiliar fechar: medido em 2026-12-26 também num programa
+        // mínimo, que só abre e fecha a captura. Não depende da fila, do dispositivo nem das imagens lidas.)
+        DropRef(session); DropRef(framePool); DropRef(closedItem); DropRef(item);
+        closedItem = null; session = null!; framePool = null!; item = null!;
     }
+
+    /// Solta a referência que o .NET segura a um objeto do Windows (WinRT) sem esperar o recolhimento de lixo.
+    static void DropRef(object? o) { try { (o as IWinRTObject)?.NativeObject.Dispose(); } catch { } }
 
     // ---------------------------------------------------------------- padrão de teste
     static readonly int testPatternBlocks = int.TryParse(Environment.GetEnvironmentVariable("TELA_TEST_PATTERN"), out var tp) ? tp : 0;
@@ -631,7 +723,7 @@ sealed unsafe class VideoStreamer : IDisposable
         patTex = device.CreateTexture2D(new Texture2DDescription
         {
             Width = W, Height = H, MipLevels = 1, ArraySize = 1, Format = Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0), Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource,
+            SampleDescription = new SampleDescription(1, 0), Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource, // (como as do WGC)
         });
         int pitch = W * 4, rows = H * 2;
         var buf = new byte[pitch * rows];
@@ -711,7 +803,7 @@ sealed unsafe class VideoStreamer : IDisposable
         poolSize = item.Size;
 
         poolFormat = hdr ? DirectXPixelFormat.R16G16B16A16Float : DirectXPixelFormat.B8G8R8A8UIntNormalized;
-        framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(winrtDevice, poolFormat, 3, poolSize);
+        framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(winrtDevice, poolFormat, PoolBuffers, poolSize);
         framePool.FrameArrived += OnFrameArrived;
         session = framePool.CreateCaptureSession(item);
         try { session.IsBorderRequired = false; } catch { }
@@ -918,51 +1010,65 @@ sealed unsafe class VideoStreamer : IDisposable
         using var frame = pool.TryGetNextFrame();
         if (frame == null) return;
         var cs = frame.ContentSize;
-        IntPtr surface = MarshalInterface<IDirect3DSurface>.FromManaged(frame.Surface);
+        var surf = frame.Surface;
+        IntPtr surface = MarshalInterface<IDirect3DSurface>.FromManaged(surf);
         try
         {
             IntPtr texPtr = GetDxgiInterface(surface, typeof(ID3D11Texture2D).GUID);
             using var tex = new ID3D11Texture2D(texPtr);
             lock (gpuLock) OnCapturedTexture(tex, cs.Width, cs.Height);
         }
-        finally { Marshal.Release(surface); }
+        finally
+        {
+            Marshal.Release(surface);
+            // solta já a referência do .NET à textura (sem isto ela esperava o recolhimento de lixo, com a textura presa)
+            DropRef(surf);
+        }
 
         // janela mudou de tamanho: recria o pool (a saída continua do mesmo tamanho, com bordas)
         if (cs.Width != poolSize.Width || cs.Height != poolSize.Height)
         {
             poolSize = cs;
-            pool.Recreate(winrtDevice, poolFormat, 3, cs);
+            pool.Recreate(winrtDevice, poolFormat, PoolBuffers, cs);
+            Program.CollectSoon(); // as cópias do tamanho antigo só voltam para a placa quando o .NET recolhe os objetos delas
         }
     }
 
-    /// Guarda a textura capturada (WGC ou DXGI) como "última tela". Chamar com gpuLock.
+    /// Chegou uma imagem (WGC ou DXGI): converte para o tamanho da transmissão, ou guarda inteira (ver `latest`). Chamar com gpuLock.
     void OnCapturedTexture(ID3D11Texture2D tex, int cw, int ch)
     {
         if (device == null || nv12[0] == null) return; // já foi encerrado (ou ainda iniciando)
         var desc = tex.Description;
+        bool keep = ddRunning || keepFrames;
         if (toneMapper != null && desc.Format != Format.R16G16B16A16_Float)
         {
             // a captura veio em 8 bits (duplicação sem ponto flutuante): não há o que converter
             toneMapper.Dispose(); toneMapper = null; hdr = false;
-            latest?.Dispose(); latest = null;
         }
-        if (latest == null || latestW != (int)desc.Width || latestH != (int)desc.Height)
+        if (latestW != (int)desc.Width || latestH != (int)desc.Height || latestFormat != desc.Format || latestKept != keep)
         {
             vpIn?.Dispose(); vpIn = null;
-            latest?.Dispose();
-            latest = device.CreateTexture2D(new Texture2DDescription
+            latest?.Dispose(); latest = null;
+            latestW = 0;
+            if (keep)
             {
-                Width = desc.Width, Height = desc.Height, MipLevels = 1, ArraySize = 1,
-                Format = desc.Format, SampleDescription = new SampleDescription(1, 0), // BGRA 8 bits ou FP16 (HDR)
-                Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
-            });
+                latest = device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = desc.Width, Height = desc.Height, MipLevels = 1, ArraySize = 1,
+                    Format = desc.Format, SampleDescription = new SampleDescription(1, 0), // BGRA 8 bits ou FP16 (HDR)
+                    Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                });
+            }
             latestW = (int)desc.Width;
             latestH = (int)desc.Height;
+            latestFormat = desc.Format;
+            latestKept = keep;
             cursor?.ResetTarget();
             if (toneMapper != null)
             {
                 toneMapper.ResetSource();
-                toneMapper.Process(latest, latestW, latestH); // cria a textura SDR do novo tamanho
+                if (keep) toneMapper.Process(latest!, latestW, latestH); // cria a textura SDR do novo tamanho
+                toneMappedAt = -1;
             }
             vpPending = true;
         }
@@ -991,14 +1097,64 @@ sealed unsafe class VideoStreamer : IDisposable
                 else if (clock.ElapsedTicks - vpFailSince > Stopwatch.Frequency * 5) Fail($"a conversão da imagem falhou ({latestW}x{latestH}: {ex.Message})");
             }
         }
-        context.CopyResource(latest, tex);
         contentW = Math.Min(cw, latestW);
         contentH = Math.Min(ch, latestH);
-        // DXGI em 8 bits: o mouse entra aqui (a cada quadro novo ou movimento do mouse a duplicação
-        // entrega a tela inteira, então nunca sobra rastro). No HDR ele entra depois da conversão.
-        if (useDd && toneMapper == null) cursor?.Draw(latest, latestW, latestH);
+        if (keep)
+        {
+            context.CopyResource(latest!, tex);
+            // DXGI em 8 bits: o mouse entra aqui (a cada quadro novo ou movimento do mouse a duplicação
+            // entrega a tela inteira, então nunca sobra rastro). No HDR ele entra depois da conversão.
+            if (toneMapper == null) cursor?.Draw(latest!, latestW, latestH);
+        }
+        else if (!vpPending && !ConvertNow(tex))
+        {
+            if (keepFrames) OnCapturedTexture(tex, cw, ch); // esta mesma imagem, agora guardando a cópia
+            return;
+        }
         capturedFrames++;
         statCaptured++;
+    }
+
+    /// Converte a imagem que acabou de chegar, direto da textura do Windows. Se a placa não aceitar, passa a guardar a cópia
+    /// inteira e converter depois (como era até a 1.0.78).
+    bool ConvertNow(ID3D11Texture2D tex)
+    {
+        try
+        {
+            if (testDirectFail) throw new Exception("falha simulada (teste)");
+            var from = tex;
+            if (toneMapper != null)
+            {
+                toneMapper.Process(tex, latestW, latestH); // HDR -> SDR
+                toneMapper.ResetSource();                  // (não segura a textura do Windows)
+                from = toneMapper.Output!;
+            }
+            using (var view = CreateInView(from)) ConvertImage(view);
+            context.Flush(); // já: a textura volta para o Windows logo em seguida
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (device.DeviceRemovedReason.Failure) return false; // a placa reiniciou: quem avisa é o TickLoop
+            keepFrames = true;
+            Log($"conversão direta da captura recusada ({ex.Message}): guardando a cópia inteira");
+            return false;
+        }
+    }
+    static readonly bool testDirectFail = Environment.GetEnvironmentVariable("TELA_TEST_DIRECTFAIL") == "1";
+
+    /// `view` (a captura) -> `image`, com o recorte e as faixas pretas.
+    void ConvertImage(ID3D11VideoProcessorInputView view)
+    {
+        SetRects();
+        Blt(view, imageOut!);
+        imageReady = true;
+    }
+
+    void Blt(ID3D11VideoProcessorInputView from, ID3D11VideoProcessorOutputView to)
+    {
+        var stream = new VideoProcessorStream { Enable = true, InputSurface = from };
+        videoContext.VideoProcessorBlt(vp!, to, 0, 1, new[] { stream }).CheckError();
     }
 
     // ================================================================ conversão (VideoProcessor)
@@ -1010,51 +1166,132 @@ sealed unsafe class VideoStreamer : IDisposable
 
     void CreateOutputTextures()
     {
-        for (int i = 0; i < Ring; i++)
+        if (!light) image = CreateNv12(); // antes das outras: a captura já começou e espera por nv12[0]
+        for (int i = ringN - 1; i >= 0; i--) nv12[i] = CreateNv12();
+    }
+
+    ID3D11Texture2D CreateNv12() => device.CreateTexture2D(new Texture2DDescription
+    {
+        Width = (uint)Width, Height = (uint)Height, MipLevels = 1, ArraySize = 1,
+        Format = Format.NV12, SampleDescription = new SampleDescription(1, 0),
+        Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget,
+    });
+
+    ID3D11VideoProcessorInputView CreateInView(ID3D11Texture2D tex)
+    {
+        videoDevice.CreateVideoProcessorInputView(tex, vpEnum!,
+            new VideoProcessorInputViewDescription { FourCC = 0, ViewDimension = VideoProcessorInputViewDimension.Texture2D, Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0 } },
+            out var view).CheckError();
+        return view!;
+    }
+
+    ID3D11VideoProcessorOutputView CreateOutView(ID3D11Texture2D tex)
+    {
+        videoDevice.CreateVideoProcessorOutputView(tex, vpEnum!,
+            new VideoProcessorOutputViewDescription { ViewDimension = VideoProcessorOutputViewDimension.Texture2D, Texture2D = new Texture2DVideoProcessorOutputView { MipSlice = 0 } },
+            out var view).CheckError();
+        return view!;
+    }
+
+    /// O encoder aceita outro quadro, mas todas as texturas estão com ele: cria mais uma. Ela entra na posição da vez, e
+    /// as que estão em uso continuam na mesma ordem (a mais antiga é a próxima). Só a thread do ritmo chama.
+    bool GrowRing()
+    {
+        lock (gpuLock)
         {
-            nv12[i] = device.CreateTexture2D(new Texture2DDescription
+            if (device == null || ringN >= ringMax) return false;
+            ID3D11Texture2D? tex = null;
+            try
             {
-                Width = (uint)Width, Height = (uint)Height, MipLevels = 1, ArraySize = 1,
-                Format = Format.NV12, SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget,
-            });
+                tex = CreateNv12();
+                // (só a versão leve converte direto para elas; sem conversão agora, o CreateProcessor cria todas)
+                var view = light && vpEnum != null ? CreateOutView(tex) : null!;
+                for (int i = ringN; i > ringIndex; i--) { nv12[i] = nv12[i - 1]; vpOut[i] = vpOut[i - 1]; }
+                nv12[ringIndex] = tex; vpOut[ringIndex] = view;
+                ringN++;
+                Log($"encoder atrasado: {ringN} texturas de entrada");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                tex?.Dispose();
+                ringMax = ringN;
+                Log($"a placa não deu mais uma textura ({ex.Message}): segue com {ringN}");
+                return false;
+            }
         }
     }
 
+    /// Principal: captura -> `image`. Leve: a `image` da principal -> as texturas do encoder dela.
     void CreateProcessor()
     {
-        vpIn?.Dispose(); vp?.Dispose(); vpEnum?.Dispose();
-        vpIn = null; vp = null; vpEnum = null;
+        vpIn?.Dispose(); imageOut?.Dispose(); vp?.Dispose(); vpEnum?.Dispose();
+        vpIn = null; imageOut = null; vp = null; vpEnum = null;
         for (int i = 0; i < vpOut.Length; i++) { vpOut[i]?.Dispose(); vpOut[i] = null!; }
         var content = new VideoProcessorContentDescription
         {
             InputFrameFormat = VideoFrameFormat.Progressive,
-            InputWidth = (uint)latestW, InputHeight = (uint)latestH,
+            InputWidth = (uint)(main?.Width ?? latestW), InputHeight = (uint)(main?.Height ?? latestH),
             OutputWidth = (uint)Width, OutputHeight = (uint)Height,
             InputFrameRate = new Rational((uint)fps, 1), OutputFrameRate = new Rational((uint)fps, 1),
             Usage = VideoUsage.PlaybackNormal,
         };
         videoDevice.CreateVideoProcessorEnumerator(content, out vpEnum).CheckError();
         videoDevice.CreateVideoProcessor(vpEnum, 0, out vp).CheckError();
-        // no HDR, o VideoProcessor lê a versão já convertida para SDR
-        videoDevice.CreateVideoProcessorInputView(toneMapper?.Output ?? latest!, vpEnum,
-            new VideoProcessorInputViewDescription { FourCC = 0, ViewDimension = VideoProcessorInputViewDimension.Texture2D, Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0 } },
-            out vpIn).CheckError();
-        for (int i = 0; i < Ring; i++)
-            videoDevice.CreateVideoProcessorOutputView(nv12[i], vpEnum,
-                new VideoProcessorOutputViewDescription { ViewDimension = VideoProcessorOutputViewDimension.Texture2D, Texture2D = new Texture2DVideoProcessorOutputView { MipSlice = 0 } },
-                out vpOut[i]).CheckError();
+        if (main != null)
+        {
+            for (int i = 0; i < ringN; i++) vpOut[i] = CreateOutView(nv12[i]);
+            vpIn = CreateInView(main.image!);
+        }
+        else
+        {
+            imageOut = CreateOutView(image!);
+            // no HDR, o VideoProcessor lê a versão já convertida para SDR
+            if (latestKept) vpIn = CreateInView(toneMapper?.Output ?? latest!);
+        }
 
-        // cores: RGB cheio -> YUV BT.709 faixa limitada (o que o decodificador espera)
+        // cores: RGB cheio -> YUV BT.709 faixa limitada (o que o decodificador espera). Na leve a imagem já está assim.
         try
         {
             using var vc1 = videoContext.QueryInterface<ID3D11VideoContext1>();
-            vc1.VideoProcessorSetStreamColorSpace1(vp, 0, ColorSpaceType.RgbFullG22NoneP709);
+            vc1.VideoProcessorSetStreamColorSpace1(vp, 0, light ? ColorSpaceType.YcbcrStudioG22LeftP709 : ColorSpaceType.RgbFullG22NoneP709);
             vc1.VideoProcessorSetOutputColorSpace1(vp, ColorSpaceType.YcbcrStudioG22LeftP709);
         }
         catch { }
         videoContext.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
         videoContext.VideoProcessorSetStreamFrameFormat(vp, 0, VideoFrameFormat.Progressive);
+    }
+
+    /// Versão leve: prepara a conversão na primeira vez. Falhou: tenta de novo a cada meio segundo e desiste depois de 5 s
+    /// (como a principal). Chamar com gpuLock.
+    bool LightReady()
+    {
+        var m = main!;
+        if (m.image == null || !m.imageReady || m.vpPending) return false; // a principal ainda não tem imagem pronta (ou já foi desligada)
+        if (vpIn != null) return true;
+        if (clock.ElapsedTicks < vpRetryAt) return false;
+        try
+        {
+            CreateProcessor();
+            vpFailSince = 0;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            vpRetryAt = clock.ElapsedTicks + Stopwatch.Frequency / 2;
+            if (vpFailSince == 0) { vpFailSince = clock.ElapsedTicks; Log("conversão da versão leve: " + ex.Message); }
+            else if (clock.ElapsedTicks - vpFailSince > Stopwatch.Frequency * 5) Fail($"a conversão da versão leve falhou ({ex.Message})");
+            return false;
+        }
+    }
+
+    /// HDR -> SDR da cópia guardada, uma vez por imagem capturada (os quadros repetidos usam o mesmo resultado).
+    void ToneMap()
+    {
+        if (toneMapper == null || latest == null || toneMappedAt == capturedFrames) return;
+        toneMapper.Process(latest, latestW, latestH);
+        if (toneMapper.Output != null) cursor?.Draw(toneMapper.Output, latestW, latestH);
+        toneMappedAt = capturedFrames;
     }
 
     // escala mantendo a proporção, com faixas pretas se precisar
@@ -1066,10 +1303,11 @@ sealed unsafe class VideoStreamer : IDisposable
         {
             // duplicação do monitor inteiro: recorta a janela onde ela está agora
             var r = WindowRect(ddHwnd);
-            int l = Math.Clamp(r.Left - ddDesktop.Left, 0, fullW - 2);
-            int tp = Math.Clamp(r.Top - ddDesktop.Top, 0, fullH - 2);
-            int rr = Math.Clamp(r.Right - ddDesktop.Left, l + 2, fullW);
-            int bt = Math.Clamp(r.Bottom - ddDesktop.Top, tp + 2, fullH);
+            var desk = ddDesktop;
+            int l = Math.Clamp(r.Left - desk.Left, 0, fullW - 2);
+            int tp = Math.Clamp(r.Top - desk.Top, 0, fullH - 2);
+            int rr = Math.Clamp(r.Right - desk.Left, l + 2, fullW);
+            int bt = Math.Clamp(r.Bottom - desk.Top, tp + 2, fullH);
             sx = l; sy = tp; cw = rr - l; ch = bt - tp;
         }
         // área escolhida (frações) -> pixels da captura (dentro da janela, se for o caso)
@@ -1427,6 +1665,8 @@ sealed unsafe class VideoStreamer : IDisposable
     static readonly bool testNoLate = Environment.GetEnvironmentVariable("TELA_TEST_NOLATE") == "1";
     static readonly int testSlowForMs = int.TryParse(Environment.GetEnvironmentVariable("TELA_TEST_SLOWFOR"), out var sf) ? sf * 1000 : 0;
 
+    long Captured() => Interlocked.Read(ref Source.capturedFrames);
+
     void TickLoop()
     {
         timeBeginPeriod(1);
@@ -1453,7 +1693,7 @@ sealed unsafe class VideoStreamer : IDisposable
                     lastStats = clock.ElapsedTicks;
                     var removed = device.DeviceRemovedReason;
                     if (removed.Failure) { Fail($"a placa de vídeo foi reiniciada (0x{removed.Code:X8})"); break; }
-                    if (!warnedNoFrames && Interlocked.Read(ref capturedFrames) == 0 && clock.ElapsedTicks - start > Stopwatch.Frequency * 4)
+                    if (!warnedNoFrames && Captured() == 0 && clock.ElapsedTicks - start > Stopwatch.Frequency * 4)
                     {
                         warnedNoFrames = true;
                         Say(new { type = "video-warn", message = "Nenhuma imagem capturada ainda. A janela está minimizada?" });
@@ -1466,7 +1706,7 @@ sealed unsafe class VideoStreamer : IDisposable
                     }
                 }
 
-                if (Interlocked.Read(ref capturedFrames) == 0) continue;                  // nada capturado ainda
+                if (Captured() == 0) continue;                  // nada capturado ainda
 
                 // Até 1 ms antes do próximo intervalo este quadro ainda pode sair (com o horário real).
                 long deadline = testNoLate ? 0 : due + periodTicks - Stopwatch.Frequency / 1000;
@@ -1477,13 +1717,13 @@ sealed unsafe class VideoStreamer : IDisposable
                 // assim que ela chega; sem captura nova, só ~2 quadros/s para a transmissão não parecer morta.
                 if (lateScore > 2 && !testNoLate && !forceKey && clock.ElapsedTicks - lastSubmitTicks < Stopwatch.Frequency / 2)
                 {
-                    while (running && Interlocked.Read(ref capturedFrames) == lastSubmitCaptured && clock.ElapsedTicks < deadline)
+                    while (running && Captured() == lastSubmitCaptured && clock.ElapsedTicks < deadline)
                     {
                         offGrid = true;
                         Thread.Sleep(1);
                     }
                     if (!running) break;
-                    if (Interlocked.Read(ref capturedFrames) == lastSubmitCaptured) { statSkipped++; lateScore *= 0.97; continue; }
+                    if (Captured() == lastSubmitCaptured) { statSkipped++; lateScore *= 0.97; continue; }
                 }
                 // o quadro anterior saiu fora do ritmo há pouco: não manda outro colado nele
                 while (running && !testNoLate && clock.ElapsedTicks - lastSubmitTicks < periodTicks * 6 / 10 && clock.ElapsedTicks < deadline)
@@ -1497,8 +1737,9 @@ sealed unsafe class VideoStreamer : IDisposable
                 // próximo intervalo tentava de novo: com o encoder levando 30 ms num jogo pesado, de
                 // 30 quadros/s saíam 19. Agora espera ele liberar e manda na hora: saem tantos quadros
                 // quanto a placa consegue.
-                while (running && (Volatile.Read(ref needInput) <= 0 || Volatile.Read(ref inFlight) >= Ring - 1))
+                while (running && (Volatile.Read(ref needInput) <= 0 || Volatile.Read(ref inFlight) >= ringN - 1))
                 {
+                    if (Volatile.Read(ref needInput) > 0 && Volatile.Read(ref inFlight) >= ringN - 1 && GrowRing()) continue;
                     if (clock.ElapsedTicks >= deadline) break;
                     offGrid = true;
                     // "não está dando conta" = o quadro anterior já teve um intervalo inteiro e não ficou
@@ -1508,7 +1749,7 @@ sealed unsafe class VideoStreamer : IDisposable
                     Thread.Sleep(1);
                 }
                 if (!running) break;
-                if (Volatile.Read(ref needInput) <= 0 || Volatile.Read(ref inFlight) >= Ring - 1)
+                if (Volatile.Read(ref needInput) <= 0 || Volatile.Read(ref inFlight) >= ringN - 1)
                 {
                     statDropped++;
                     if (clock.ElapsedTicks - lastSubmitTicks > periodTicks) lateScore = Math.Min(20, lateScore + 1);
@@ -1521,7 +1762,7 @@ sealed unsafe class VideoStreamer : IDisposable
                 else lateScore *= 0.9;
                 if (t100 <= lastTime100ns) t100 = lastTime100ns + 1000; // sempre crescente
                 Interlocked.Decrement(ref needInput);
-                long capturedNow = Interlocked.Read(ref capturedFrames);
+                long capturedNow = Captured();
                 if (SubmitFrame(t100))
                 {
                     lastTime100ns = t100;
@@ -1560,16 +1801,24 @@ sealed unsafe class VideoStreamer : IDisposable
         int idx = ringIndex;
         lock (gpuLock)
         {
-            if (vp == null || vpIn == null || vpOut[idx] == null) return false;
-            ringIndex = (ringIndex + 1) % Ring;
-            if (toneMapper != null && latest != null)
+            if (main != null)
             {
-                toneMapper.Process(latest, latestW, latestH); // HDR -> SDR
-                if (useDd && toneMapper.Output != null) cursor?.Draw(toneMapper.Output, latestW, latestH);
+                if (!LightReady()) return false;
+                Blt(vpIn!, vpOut[idx]);
             }
-            SetRects();
-            var stream = new VideoProcessorStream { Enable = true, InputSurface = vpIn };
-            videoContext.VideoProcessorBlt(vp, vpOut[idx], 0, 1, new[] { stream }).CheckError();
+            else
+            {
+                if (vp == null || vpPending) return false; // a conversão está falhando (ver OnCapturedTexture)
+                if (latestKept)
+                {
+                    if (vpIn == null) return false;
+                    ToneMap();
+                    ConvertImage(vpIn);
+                }
+                if (!imageReady) return false;
+                context.CopyResource(nv12[idx], image!);
+            }
+            ringIndex = (ringIndex + 1) % ringN;
             // manda os comandos para a placa já (senão ficam na fila do D3D até alguém precisar deles
             // e o encoder espera à toa: com a placa disputada cada milissegundo de fila conta)
             context.Flush();
@@ -1607,6 +1856,7 @@ sealed unsafe class VideoStreamer : IDisposable
         Program.SendJson(new
         {
             type = "video-stats",
+            textures = ringN, // de entrada do encoder: acima de 3 = ele atrasou em algum momento
             fps = Math.Round(frames / seconds, 1),
             captureFps = Math.Round(captured / seconds, 1),
             kbps = (int)(bytes * 8 / 1000 / seconds),
@@ -1662,24 +1912,21 @@ sealed unsafe class VideoStreamer : IDisposable
     void ReleaseAll()
     {
         ReleaseDd();
-        try { if (framePool != null) framePool.FrameArrived -= OnFrameArrived; } catch { }
-        try { if (closedItem != null) closedItem.Closed -= OnItemClosed; } catch { }
-        closedItem = null;
-        try { session?.Dispose(); } catch { }
-        try { framePool?.Dispose(); } catch { }
-        session = null!; framePool = null!; item = null!;
+        CloseWgc();
         if (codecApi != IntPtr.Zero) { Marshal.Release(codecApi); codecApi = IntPtr.Zero; }
         lock (gpuLock)
         {
-            try { vpIn?.Dispose(); vp?.Dispose(); vpEnum?.Dispose(); } catch { }
+            try { vpIn?.Dispose(); imageOut?.Dispose(); vp?.Dispose(); vpEnum?.Dispose(); image?.Dispose(); } catch { }
+            imageOut = null; image = null; imageReady = false; latestKept = false;
             for (int i = 0; i < Ring; i++)
             {
                 try { vpOut[i]?.Dispose(); nv12[i]?.Dispose(); } catch { }
                 vpOut[i] = null!; nv12[i] = null!;
             }
+            ringN = RingStart; ringMax = Ring; ringIndex = 0;
             try { latest?.Dispose(); } catch { }
             try { toneMapper?.Dispose(); } catch { }
-            toneMapper = null; hdr = false;
+            toneMapper = null; hdr = false; toneMappedAt = -1;
             vpIn = null; vp = null; vpEnum = null; latest = null; latestW = latestH = 0;
         }
         try { events?.Dispose(); } catch { }
@@ -1690,6 +1937,8 @@ sealed unsafe class VideoStreamer : IDisposable
         try { (winrtDevice as IDisposable)?.Dispose(); } catch { }
         winrtDevice = null!;
         try { videoContext?.Dispose(); videoDevice?.Dispose(); } catch { }
+        // (Flush: o D3D só destrói de verdade o que foi solto quando a fila dele anda)
+        try { if (!light) { context?.ClearState(); context?.Flush(); } } catch { }
         try { context?.Dispose(); device?.Dispose(); } catch { }
         videoContext = null!; videoDevice = null!; context = null!; device = null!;
         sequenceHeader = null;

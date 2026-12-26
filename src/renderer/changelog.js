@@ -13,6 +13,19 @@
 //   items  (opcional) lista de frases; **assim** fica em negrito
 const CHANGELOG = [
   {
+    v: '1.0.79',
+    title: 'Transmitir pesa bem menos na placa de vídeo',
+    items: [
+      '**A captura da tela usa cerca de um terço da memória da placa de vídeo** que usava: nos testes com jogo aberto, de 133 para 46 MB em 1080p e de 344 para 93 MB em 4K. A imagem e os quadros por segundo continuam os mesmos. Sobra mais para o jogo.',
+      '**Uso do PC**: em Opções → Uso do PC, um quadrinho na sala mostra quanto a sua transmissão e o app estão usando de processador, memória e placa de vídeo. Arraste para onde quiser.',
+      '**Parou de transmitir, a memória volta para a placa.** Antes ela ficava presa até fechar o app, e aumentava a cada vez que você transmitia de novo.',
+      'A versão leve da sua tela (a das miniaturas e de quem está com a internet fraca) só liga quando alguém precisa dela, e ficou um pouco mais nítida.',
+      '**Replay e gravação da sua própria tela durante o jogo**: na Nativa direta, a imagem parava quando a prévia era escondida. Agora continua gravando.',
+      'Se a versão leve falhar no meio da transmissão, quem estava nela passa para a tela cheia, em vez de ficar com a imagem congelada.',
+      'toddy bucha',
+    ],
+  },
+  {
     v: '1.0.78',
     title: 'Assistir pelo celular',
     items: [

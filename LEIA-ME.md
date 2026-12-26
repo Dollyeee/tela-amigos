@@ -160,7 +160,25 @@ O link colado no campo de entrar do app também funciona (o app tira o código d
   num segundo encoder da placa). Recebem a leve: quem vê a sua tela em miniatura, quem escolheu 540p ou menos, e quem
   está com a rede fraca enquanto a dos outros está boa (fica 1 min na leve e tenta a cheia de novo; se cair outra vez
   logo, espera 2, 4, até 8 min). O bitrate da cheia passa a seguir só quem está nela; o da leve, a pior rede entre quem
-  está nela. Se a placa não abrir o segundo encoder, tudo segue só com a cheia, como antes.
+  está nela. Se a placa não abrir o segundo encoder, tudo segue só com a cheia, como antes. Desde a v1.0.79 esse segundo
+  encoder só abre quando alguém precisa da leve (quem já assiste continua na cheia até ele ficar pronto) e fica até o fim
+  da transmissão: desligar encoder no meio do jogo já travou a placa de um amigo.
+- **Memória da placa de vídeo (VRAM)** (v1.0.79): o helper caiu de 344 para 93 MB capturando uma janela 4K em 1080p, e de
+  133 para 46 MB com a janela em 1080p (sem a leve ligada; medido em 2026-12-26 numa RTX 4060 com um jogo aberto), com a mesma imagem e o mesmo ritmo. O que
+  mudou: a imagem capturada é convertida na hora para o tamanho da transmissão, sem guardar uma cópia da tela inteira
+  (se a placa recusar, volta sozinho ao jeito antigo; `TELA_KEEP_FRAMES=1` força); a leve reduz essa mesma imagem em vez
+  de abrir outra captura; a fila do Windows tem 1 cópia em vez de 3 (`TELA_TEST_POOL` muda, para comparar); a do encoder começa com 3 texturas e só cresce (até
+  6) se ele atrasar (`textures` no diagnóstico). Ao parar de transmitir, a memória volta para a placa (antes ficava presa
+  até fechar o app, e crescia a cada transmissão); o Windows ainda segura uma textura do tamanho da tela por captura de janela.
+  O app inteiro (janela + helper) transmitindo em AV1 1080p com jogo aberto: 296 -> 175 MB. No modo adaptativo cada amigo
+  que assiste custa mais uns 30 a 55 MB (um encoder por amigo); na "Nativa direta" o custo não muda com o número de amigos.
+  Tentado e sem efeito na memória da janela: deixá-la "dormir" minimizada e `--force-gpu-mem-available-mb`.
+- **Uso do PC** (v1.0.79): em Opções, liga um quadrinho na sala (`uso.js`) com processador, memória, placa e VRAM da
+  transmissão (o helper), do app e do PC inteiro. Quem mede é o helper (`Usage.cs`, contadores do Windows), a cada 2 s e
+  só com o quadrinho à vista; cada leitura leva uns 5 ms. A última leitura vai no diagnóstico.
+- **Prévia só quando alguém a usa** (v1.0.79): na "Nativa direta", com a janela minimizada, o jogo aberto ou a sua tela
+  escondida, o decodificador da prévia fecha (em AV1 devolve uns 40 MB; em H.264 quase nada). O replay, a gravação e a janelinha da sua própria tela mantêm a prévia
+  ligada (antes, com o jogo aberto, eles ficavam sem imagem).
 - **Barra de cada tela mais simples** (v1.0.64): à vista só volume, caneta, salvar clipe, focar (desenho próprio, antes
   igual ao de tela cheia) e tela cheia, mais a 2ª tela quando o amigo tem. O resto mora no "⋯", em grupos (Assistir,
   Gravar e salvar, Mais) e com nomes curtos. No Terminal a lista escrita continua como era.
@@ -227,7 +245,8 @@ Testes (todos sem som; duas cópias escondidas do app na porta 47911, um de cada
   (`TELA_CAPTEST_NOMONITOR=1`), o DXGI "cai" de mentira (`TELA_CAPTEST_CRASH=dxgi`); confere também a leitura do
   registro de falhas do Windows com um XML de exemplo;
 - `node scripts/direct-test.js [H264|HEVC|AV1]` – "Nativa direta" com o helper de verdade, quadro a quadro; no fim
-  confere a versão leve (o segundo encoder) e a volta para a cheia.
+  confere a versão leve (o segundo encoder, que só pode abrir quando alguém precisa), a volta para a cheia e a própria
+  prévia desligando e voltando. Com `TELA_TEST_PATTERN=2` usa um desenho em vez de capturar a tela.
 - `node scripts/web-test.js` – a página "Assistir no celular" de ponta a ponta: um servidor de sala de mentira (as mesmas
   regras do servidor de verdade, inclusive quais sites podem entrar), o site num servidor local, uma cópia do app
   transmitindo uma tela sintética e a página aberta num Electron sem o app (`scripts/web-phone.js`, janela escondida

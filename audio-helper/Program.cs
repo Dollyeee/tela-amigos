@@ -7,8 +7,8 @@
 //             {"id":3,"cmd":"start","mode":"app","pid":456,"selfPid":123} (só um app e seus filhos)
 //             {"id":4,"cmd":"stop"}
 //             {"id":5,"cmd":"video-start", ...} / video-stop / video-key / video-bitrate
-//             (video-start com "light":{maxWidth,maxHeight,fps,kbps} abre também a versão leve; video-key e
-//              video-bitrate com "light":true valem para ela)
+//             video-light-start {maxWidth,maxHeight,fps,kbps}: liga a versão leve da transmissão em andamento (só quando
+//              alguém precisa dela); video-key e video-bitrate com "light":true valem para ela
 //   stdout -> pacotes [tipo:1 byte][tamanho:uint32 LE][dados]
 //             1 = JSON, 2 = PCM s16le estéreo 48 kHz, 3 = quadro H.264 ([flags][int64 µs][Annex B]),
 //             4 = PCM do PC inteiro (clipes), 5 = quadro da versão leve (mesmo formato do 3)
@@ -26,7 +26,7 @@ static class Program
     public const int Channels = 2;
     static Mixer? mixer;
     static volatile VideoStreamer? video; // só a thread "video-cmd" cria/encerra
-    static volatile VideoStreamer? videoLight; // a versão leve da mesma tela (2ª qualidade), quando pedida
+    static volatile VideoStreamer? videoLight; // a versão leve da mesma tela (2ª qualidade), quando alguém precisa
     static GameWatcher? gameWatcher;
     static Mixer? clipMixer; // áudio do PC inteiro (menos este app) para os clipes
 
@@ -142,10 +142,27 @@ static class Program
         long end = Environment.TickCount64 + DisposeWaitMs;
         bool stuck = false;
         foreach (var t in threads) if (!t.Join((int)Math.Max(0, end - Environment.TickCount64))) stuck = true;
+        if (threads.Count > 0) Collect(1000);
         if (!stuck) return;
         int n = Interlocked.Increment(ref abandonedVideo);
         Console.Error.WriteLine($"[video] encoder preso ao desligar ({VideoStreamer.CurrentStep}): deixado para trás ({n})");
         SendJson(new { type = "warn", message = $"A placa de vídeo não soltou o encoder em {DisposeWaitMs / 1000} s (etapa: {VideoStreamer.CurrentStep}): ele ficou para trás e a captura segue com um encoder novo ({n}ª vez)" });
+    }
+
+    // Os objetos da captura do Windows (WinRT) só soltam a placa de vídeo quando o .NET os recolhe, e com pouco lixo isso
+    // podia nunca acontecer: depois de parar de transmitir, o auxiliar seguia com tudo na memória da placa (128 MB medidos
+    // em 4K) até o app fechar. Numa thread própria e com prazo: soltar objeto da placa pode travar junto com o driver.
+    static void Collect(int waitMs)
+    {
+        var t = new Thread(() => { for (int i = 0; i < 2; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); } }) { IsBackground = true, Name = "video-collect" };
+        t.Start();
+        t.Join(waitMs);
+    }
+    static int collectSoon;
+    /// O mesmo, daqui a 1 s e no máximo uma vez por segundo (janela sendo redimensionada).
+    public static void CollectSoon()
+    {
+        if (Interlocked.Exchange(ref collectSoon, 1) == 0) Task.Delay(1000).ContinueWith(_ => { Volatile.Write(ref collectSoon, 0); Collect(0); });
     }
 
     /// Põe um comando de vídeo na fila. Se a placa já está travada, responde erro na hora
@@ -281,12 +298,6 @@ static class Program
                         string vcodec = root.TryGetProperty("codec", out var vc) ? vc.GetString() ?? "h264" : "h264";
                         int vfps = root.GetProperty("fps").GetInt32(), vkbps = root.GetProperty("kbps").GetInt32();
                         int vmaxW = root.GetProperty("maxWidth").GetInt32(), vmaxH = root.GetProperty("maxHeight").GetInt32();
-                        // versão leve (opcional): menor e a menos quadros por segundo, para miniaturas e redes fracas
-                        bool wantLight = root.TryGetProperty("light", out var lo) && lo.ValueKind == JsonValueKind.Object;
-                        int lW = wantLight && lo.TryGetProperty("maxWidth", out var a1) ? a1.GetInt32() : 960;
-                        int lH = wantLight && lo.TryGetProperty("maxHeight", out var a2) ? a2.GetInt32() : 540;
-                        int lFps = wantLight && lo.TryGetProperty("fps", out var a3) ? a3.GetInt32() : 30;
-                        int lKbps = wantLight && lo.TryGetProperty("kbps", out var a4) ? a4.GetInt32() : 1800;
                         int gen = Interlocked.Increment(ref videoGen);
                         var vid = id;
                         VideoCmd(id, "iniciar a captura", () =>
@@ -304,20 +315,32 @@ static class Program
                             catch { v.Dispose(); throw; }
                             // demorou e o app já desistiu (pediu outra coisa): não deixa capturando sozinho
                             if (Volatile.Read(ref videoGen) != gen) { v.Dispose(); throw new Exception("início cancelado"); }
-                            // a versão leve é um extra: se a placa não abrir um segundo encoder, segue só com a principal
-                            VideoStreamer? lv = null;
-                            string? lightErr = null;
-                            if (wantLight && (lW < v.Width || lH < v.Height))
-                            {
-                                try { lv = new VideoStreamer(lFps, lKbps, vcodec, light: true); lv.Start(target, lW, lH); }
-                                catch (Exception lex) { lv?.Dispose(); lv = null; lightErr = lex.Message; }
-                            }
-                            if (Volatile.Read(ref videoGen) != gen) { lv?.Dispose(); v.Dispose(); throw new Exception("início cancelado"); }
                             video = v;
-                            videoLight = lv;
                             SendJson(new { id = vid, type = "video-started", width = v.Width, height = v.Height, encoder = v.EncoderName, codec = v.Codec, minQp = v.MinQp,
-                                adapter = v.AdapterName, capture = v.CaptureMode,
-                                light = lv != null, lightWidth = lv?.Width ?? 0, lightHeight = lv?.Height ?? 0, lightError = lightErr });
+                                adapter = v.AdapterName, capture = v.CaptureMode });
+                        });
+                        break;
+                    }
+                    case "video-light-start":
+                    {
+                        // versão leve: menor e a menos quadros por segundo, para miniaturas e redes fracas. É um extra: se a
+                        // placa não abrir um segundo encoder, a transmissão segue só com a principal. Fica ligada até o fim
+                        // da transmissão (ligar e desligar encoder no meio do jogo já travou a placa de um amigo).
+                        int L(string k, int d) => root.TryGetProperty(k, out var e) && e.ValueKind == JsonValueKind.Number ? e.GetInt32() : d;
+                        int lW = L("maxWidth", 960), lH = L("maxHeight", 540), lFps = L("fps", 30), lKbps = L("kbps", 1800);
+                        var vid = id;
+                        VideoCmd(id, "iniciar a versão leve", () =>
+                        {
+                            var v = video ?? throw new Exception("a captura nativa não está ligada");
+                            var lv = videoLight;
+                            if (lv == null)
+                            {
+                                if (lW >= v.Width && lH >= v.Height) throw new Exception("a transmissão já é pequena");
+                                lv = new VideoStreamer(v, lFps, lKbps);
+                                try { lv.StartLight(lW, lH); } catch { lv.Dispose(); throw; }
+                                videoLight = lv;
+                            }
+                            SendJson(new { id = vid, type = "video-light-started", width = lv.Width, height = lv.Height });
                         });
                         break;
                     }
@@ -343,9 +366,8 @@ static class Program
                         {
                             var v = video ?? throw new Exception("a captura nativa não está ligada");
                             string method = v.Recapture(rmode);
-                            string? lightErr = null;
-                            try { videoLight?.Recapture(rmode); } catch (Exception lex) { lightErr = lex.Message; }
-                            SendJson(new { id = vid, type = "video-recaptured", method, lightError = lightErr });
+                            videoLight?.RequestKeyFrame(); // (usa a imagem da principal: não tem captura para refazer)
+                            SendJson(new { id = vid, type = "video-recaptured", method });
                         });
                         break;
                     }
@@ -453,6 +475,19 @@ static class Program
                         bool high = !root.TryGetProperty("on", out var bo) || bo.GetBoolean();
                         var got = Priority.Boost(pids, high);
                         SendJson(new { id, type = "boost", result = got.ToDictionary(k => k.Key.ToString(), k => k.Value) });
+                        break;
+                    }
+                    case "usage":
+                    {
+                        // quanto o app (pids) e a transmissão (este processo) estão usando do PC (ver Usage.cs)
+                        var upids = new HashSet<int>();
+                        if (root.TryGetProperty("pids", out var upl) && upl.ValueKind == JsonValueKind.Array) foreach (var e in upl.EnumerateArray()) upids.Add(e.GetInt32());
+                        var uid = id;
+                        Task.Run(() =>
+                        {
+                            try { SendJson(new { id = uid, type = "usage", usage = Usage.Read(upids) }); }
+                            catch (Exception uex) { SendJson(new { id = uid, type = "error", message = "uso do PC: " + uex.Message }); }
+                        });
                         break;
                     }
                     case "media-key":

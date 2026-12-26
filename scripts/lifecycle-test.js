@@ -1085,6 +1085,85 @@ async function pageA() {
       lightBitrate(sh, Infinity);     // ninguém reclamando: volta ao teto
       window.Helper.videoBitrate = vb;
       check('versão leve: o bitrate acompanha a pior rede dela e volta ao teto (sem ficar mexendo à toa)', a === 850 && sentKb.join(',') === '850,1800' && sh.lightKbps === 1800, sentKb.join(','));
+      // o segundo encoder só abre quando alguém precisa, uma vez só; se não abrir, todos ficam na cheia
+      const share0 = state.share, start0 = window.NativeVideo.startLight, drop0 = window.NativeVideo.dropLight;
+      const send0 = window.applySendParams; window.applySendParams = () => {}; // (transmissão de mentira: nada vai para o amigo)
+      let asked = 0, settle = null, dropped = '';
+      window.NativeVideo.startLight = (kb) => { asked = kb; return new Promise((ok, no) => { settle = { ok, no }; }); };
+      window.NativeVideo.dropLight = (why) => { dropped = why; };
+      const mk = () => ({ videoLight: {}, lightKbps: 1300, codec: 'hevc', lightState: 'off', lightAt: 0, direct: false, settings: state.settings, video: null, height: 1080 }); // (com altura: a resolução inteligente, a cada segundo, não procura o vídeo)
+      const l1 = state.share = mk();
+      window.Helper.videoBitrate = (kb, light) => { if (light) sentKb.push('cedo'); };
+      lightBitrate(l1, 700); // desligada: o bitrate dela não pode mudar sem o encoder saber
+      ensureLight(l1); const during = l1.lightState, kb1 = asked; asked = 0;
+      ensureLight(l1); const twice = asked;
+      settle.ok(); await sleep(30);
+      check('versão leve: liga uma vez só, quando alguém precisa, com o bitrate certo', during === 'starting' && kb1 === 1300 && twice === 0 && l1.lightState === 'on' && l1.lightKbps === 1300 && !sentKb.includes('cedo'), during + ' ' + kb1 + ' ' + twice + ' ' + l1.lightState);
+      window.Helper.videoBitrate = vb;
+      const l2 = state.share = mk();
+      ensureLight(l2); settle.no(new Error('sem sessão de encoder')); await sleep(30);
+      check('versão leve: a placa não abriu o segundo encoder -> todos na cheia', l2.lightState === 'failed' && l2.videoLight === null);
+      const l3 = state.share = mk(); l3.lightState = 'on';
+      onHelperEvent({ type: 'video-light-error', message: 'encoder parou' }); await sleep(30);
+      check('versão leve: o encoder dela parou no meio -> todos voltam para a cheia', l3.lightState === 'failed' && l3.videoLight === null && dropped === 'encoder parou');
+      state.share = share0; window.NativeVideo.startLight = start0; window.NativeVideo.dropLight = drop0; window.applySendParams = send0;
+      for (const p of state.peers.values()) applySendParams(p);
+    }
+
+    // ---------------------------------------------------------------- 7c1) quadrinho "Uso do PC"
+    {
+      const real = window.Helper.usage, seen0 = state.windowSeen;
+      let asks = 0;
+      window.Helper.usage = (p) => { asks++; return real(p); };
+      state.windowSeen = true;
+      const before = !!$('#uso-card');
+      window.Uso.set(true);
+      await until(() => window.Uso.last() && window.Uso.last().pc.cpu != null, 12000, 'medir o uso do PC').catch(() => {});
+      const u = window.Uso.last();
+      const okRow = (r) => !!r && r.cpu >= 0 && r.cpu <= 100 && r.ram > 5;
+      check('uso do PC: mede o app, a transmissão e o PC inteiro', !!u && okRow(u.app) && okRow(u.live) && u.pc.ram > u.app.ram && u.ramTotal > u.pc.ram && u.app.ram > 50, JSON.stringify(u));
+      check('uso do PC: o quadrinho mostra as linhas (desligado, ele não existe)', !before && /Transmissão/.test($('#uso-card').textContent) && /PC inteiro/.test($('#uso-card').textContent) && $('#opt-uso').checked);
+      {
+        const card = $('#uso-card'), head = card.querySelector('.uso-head'), pos0 = localStorage.getItem('usoPos');
+        const drag = (x, y) => {
+          const r = head.getBoundingClientRect(), ev = (t, cx, cy) => head.dispatchEvent(new PointerEvent(t, { clientX: cx, clientY: cy, button: 0, pointerId: 77, bubbles: true }));
+          ev('pointerdown', r.left + 5, r.top + 5); ev('pointermove', x + 5 + (r.left - card.getBoundingClientRect().left), y + 5 + (r.top - card.getBoundingClientRect().top)); ev('pointerup', 0, 0);
+          const b = card.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.top), b.right <= innerWidth && b.bottom <= innerHeight && b.left >= 0 && b.top >= 0];
+        };
+        const a = drag(120, 90), kept = JSON.parse(localStorage.getItem('usoPos') || '{}'), far = drag(9000, 9000);
+        window.Uso.set(false); localStorage.setItem('usoPos', JSON.stringify({ x: 120, y: 90 })); window.Uso.set(true);
+        const back = $('#uso-card').getBoundingClientRect();
+        check('uso do PC: arrastar muda de lugar, fica guardado e nunca sai da janela', Math.abs(a[0] - 120) < 3 && Math.abs(a[1] - 90) < 3 && Math.abs(kept.x - 120) < 3 && far[2] && Math.round(back.left) === 120 && Math.round(back.top) === 90, JSON.stringify([a, kept, far, back.left, back.top]));
+        if (pos0 === null) localStorage.removeItem('usoPos'); else localStorage.setItem('usoPos', pos0);
+      }
+      state.windowSeen = false; await sleep(1500);
+      const n0 = asks; await sleep(2600);
+      check('uso do PC: com a janela escondida ninguém mede', asks === n0, asks - n0);
+      window.Uso.set(false);
+      check('uso do PC: desligar tira o quadrinho', !$('#uso-card') && !$('#opt-uso').checked && localStorage.getItem('uso') === '0');
+      window.Helper.usage = real; state.windowSeen = seen0;
+    }
+
+    // ---------------------------------------------------------------- 7c2) a minha prévia só decodifica se alguém a usa
+    // (o decodificador segura vários quadros inteiros na memória da placa)
+    {
+      const keep = { gaming: state.gaming, seen: state.windowSeen, pip: state.pipId, isOn: window.Clips.isOn, isRec: window.Clips.isRecording, gh: localStorage.getItem('gamehide') };
+      const at = (o) => {
+        state.gaming = !!o.game; state.windowSeen = !o.min; state.pipId = o.pip ? 'me' : null;
+        window.Clips.isOn = (id) => id === 'me' && !!o.replay; window.Clips.isRecording = (id) => id === 'me' && !!o.rec;
+        if (o.hidden) state.hidden.add('me'); else state.hidden.delete('me');
+        localStorage.setItem('gamehide', o.keepOnGame ? '0' : '1');
+        return previewNeeded();
+      };
+      const hid = state.hidden.has('me');
+      const on = [at({}), at({ game: 1, keepOnGame: 1 })], off = [at({ min: 1 }), at({ game: 1 }), at({ hidden: 1 })];
+      const used = [at({ game: 1, replay: 1 }), at({ min: 1, replay: 1 }), at({ game: 1, rec: 1 }), at({ min: 1, pip: 1 }), at({ hidden: 1, rec: 1 })];
+      Object.assign(state, { gaming: keep.gaming, windowSeen: keep.seen, pipId: keep.pip });
+      Object.assign(window.Clips, { isOn: keep.isOn, isRecording: keep.isRec });
+      if (hid) state.hidden.add('me'); else state.hidden.delete('me');
+      localStorage.setItem('gamehide', keep.gh === null ? '0' : keep.gh);
+      check('prévia: ligada quando aparece; desligada com a janela minimizada, com o jogo aberto ou escondida', on.every(Boolean) && !off.some(Boolean), on + ' / ' + off);
+      check('prévia: o replay, a gravação e a janelinha da minha tela continuam com imagem no jogo e minimizado', used.every(Boolean), String(used));
     }
 
     // ---------------------------------------------------------------- 7d) a placa de vídeo está codificando?

@@ -10,8 +10,11 @@
 //    Chromium jogar fora o quadro da placa que estava saindo, sem perda de pacote aparente;
 //  - a trilha vazia quase não gera quadros-chave sozinha (se voltar a gerar vários por segundo, uma
 //    versão nova do Chromium mudou alguma coisa: ver native-video.js);
-//  - no fim, a versão leve (2ª qualidade, o segundo encoder do helper): B passa a ver a tela de A em miniatura e
-//    tem de receber a leve (até 540 linhas, ~30 quadros/s); depois volta para a cheia.
+//  - no fim, a versão leve (2ª qualidade, o segundo encoder do helper): ela não pode estar ligada antes; B passa a ver
+//    a tela de A em miniatura e tem de receber a leve (até 540 linhas, ~30 quadros/s) sem a imagem parar enquanto o
+//    encoder dela abre; depois volta para a cheia;
+//  - a própria prévia de A desliga quando ninguém a vê (o decodificador fecha) e volta com a imagem cheia.
+// TELA_TEST_PATTERN=<n> usa um desenho com movimento em vez de capturar a tela 1.
 // Rodar depois de trocar a versão do Electron ou de mexer no native-video.js / no helper.
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -70,7 +73,11 @@ const scriptA = common + `
     if (!state.share.direct) throw new Error('não ficou na nativa direta (nativo=' + state.share.native + ')');
     if (state.share.audio) throw new Error('o teste ligou o áudio');
     log('transmitindo: ' + state.share.width + 'x' + state.share.height + ' ' + state.share.codec + ' · ' + state.share.encoder + ' · piso de QP ' + (state.share.minQp || 'sem') + ' · começo ' + state.nativeKbps + ' kb/s');
-    log('versão leve: ' + (state.share.videoLight ? 'ligada ' + state.share.lightKbps + ' kb/s' : 'desligada (' + (window.NativeVideo.dbg.lightErr || '?') + ')'));
+    // o segundo encoder só pode abrir quando alguém precisar da leve (parado ele ocupava memória da placa à toa)
+    if (!state.share.videoLight) log('versão leve: desligada (' + (window.NativeVideo.dbg.lightErr || '?') + ')');
+    else if (state.share.lightState !== 'off') log('versão leve: ligada sem ninguém precisar (' + state.share.lightState + ')');
+    else log('versão leve: pronta, ainda sem encoder');
+    (async () => { const sh = state.share; await until(() => sh.lightState === 'on' || sh.lightState === 'failed', (SECS + 60) * 1000, 'a leve ligar'); log('encoder da leve: ' + sh.lightState + (window.NativeVideo.dbg.lightErr ? ' (' + window.NativeVideo.dbg.lightErr + ')' : '')); })().catch(() => {});
     const peer = () => [...state.peers.values()][0];
     const pid = peer().id;
     let po = null, stop = false, lastW = null;
@@ -98,6 +105,21 @@ const scriptA = common + `
     const ring = await window.NativeVideo.traceDump();
     for (const f of ring) log('S ' + f[2] + ' ' + f[1] + ' ' + f[3] + ' ' + f[4] + ' ' + (f[0] / 1000).toFixed(3));
     log('RESUMO-A ' + JSON.stringify({ ...sum, codec: state.share.codec, alvo: state.nativeKbps, bwe: Math.round(state.netInfo.avail || 0), rede: state.netInfo.level }));
+    // a própria prévia: sem ninguém vendo, sobra só uma cópia pequena (o decodificador fecha); de volta, vem a imagem cheia
+    {
+      const tr = state.share.preview.getVideoTracks()[0].clone(), rd = new MediaStreamTrackProcessor({ track: tr }).readable.getReader();
+      let last = 0, n = 0;
+      (async () => { for (;;) { const { value, done } = await rd.read(); if (done) return; last = value.displayWidth; n++; value.close(); } })().catch(() => {});
+      await sleep(500);
+      const cheia = last;
+      state.windowSeen = false; updatePreview(); await sleep(1200);
+      const parada = last, n0 = n; await sleep(500);
+      const quieta = n === n0, t0 = performance.now();
+      state.windowSeen = true; updatePreview();
+      await until(() => last > 1000, 5000, 'a prévia voltar').catch(() => {});
+      log('PREVIA ' + JSON.stringify({ cheia, parada, quieta, volta: last, ms: Math.round(performance.now() - t0) }));
+      tr.stop();
+    }
     log('A OK');
   } catch (e) { log('FALHOU A: ' + e.message); }
   await sleep(500);
@@ -149,13 +171,17 @@ const scriptB = common + `
     log('RESUMO-B ' + JSON.stringify({ secs: SECS, w: prev.frameWidth, h: prev.frameHeight, mime: prev.mime, fps: +(dd('framesDecoded') / SECS).toFixed(1), rec: dd('framesReceived'), kbps: Math.round(dd('bytesReceived') * 8 / SECS / 1000),
       keys: dd('keyFramesDecoded'), pli: dd('pliCount'), nack: dd('nackCount'), lost: dd('packetsLost'), freezes: dd('freezeCount'), frozen: +((prev.totalFreezesDuration || 0) - (first.totalFreezesDuration || 0)).toFixed(2), holes, worst, buffer: dd('jitterBufferEmittedCount') ? Math.round(dd('jitterBufferDelay') / dd('jitterBufferEmittedCount') * 1000) : null }));
     // versão leve: vendo a tela de A em miniatura, chega a leve do segundo encoder do helper; depois, a cheia de volta
+    // (a leve liga nessa hora: enquanto isso a cheia tem de continuar chegando, sem buraco na imagem)
+    let gap = 0, watching = true;
+    (async () => { let last = performance.now(), n = (await st()).framesDecoded; while (watching) { await sleep(30); const s = await st(); if (!s) continue; const t = performance.now(); if (s.framesDecoded !== n) { n = s.framesDecoded; last = t; } gap = Math.max(gap, t - last); } })().catch(() => {});
     sendRelay(peer().id, { kind: 'want', level: 'thumb', maxH: 0 });
     try {
       let l1 = null;
       await until(async () => { const s = await st(); if (s && s.frameHeight > 0 && s.frameHeight <= 540) { l1 = s; return true; } return false; }, 15000, 'receber a versão leve');
       await sleep(3000);
+      watching = false;
       const l2 = await st();
-      log('LEVE ' + JSON.stringify({ w: l2.frameWidth, h: l2.frameHeight, fps: +((l2.framesDecoded - l1.framesDecoded) / 3).toFixed(1) }));
+      log('LEVE ' + JSON.stringify({ w: l2.frameWidth, h: l2.frameHeight, fps: +((l2.framesDecoded - l1.framesDecoded) / 3).toFixed(1), gap: Math.round(gap) }));
     } catch (e) { log('LEVE falhou: ' + e.message); }
     sendRelay(peer().id, { kind: 'want', level: 'full', maxH: 0 });
     await until(async () => { const s = await st(); return s && s.frameHeight > 540; }, 15000, 'voltar para a cheia').then(() => log('CHEIA de volta')).catch((e) => log('CHEIA falhou: ' + e.message));
@@ -236,19 +262,24 @@ function run(name, script) {
     console.log(`quadro a quadro: ${inRange.length} saíram do transform no trecho comum, ${gone.length} não foram montados no receptor`);
     for (const f of gone.slice(0, 8)) {
       const i = sent.indexOf(f), nx = sent[i + 1];
-      console.log(`   sumiu: ${f.at} s, ${f.size} B${f.key ? ' (keyframe nosso)' : ''}; o quadro seguinte foi num quadro vazio do tipo ${nx ? nx.slot : '?'}`);
+      console.log(`   sumiu: ${f.at} s (${(Number(f.at) - Number(inRange[0].at)).toFixed(1)} s depois do primeiro), ${f.size} B${f.key ? ' (keyframe nosso)' : ''}; o quadro seguinte foi num quadro vazio do tipo ${nx ? nx.slot : '?'}`);
     }
     if (gone.length) fails.push(`${gone.length} quadro(s) saíram e não chegaram montados`);
   } else if (CODEC !== 'AV1') fails.push('sem registro quadro a quadro para cruzar');
 
   // a versão leve (o segundo encoder do helper)
   const leve = json(b.lines, 'LEVE');
+  if (a.lines.some((l) => /^versão leve: ligada sem/.test(l))) fails.push('o encoder da versão leve abriu sem ninguém precisar');
   if (a.lines.some((l) => /^versão leve: desligada/.test(l))) fails.push('a versão leve não abriu (' + a.lines.find((l) => /^versão leve:/.test(l)) + ')');
   else if (!leve) fails.push('a versão leve não chegou a quem via em miniatura' + (b.lines.find((l) => /^LEVE falhou/.test(l)) ? ` (${b.lines.find((l) => /^LEVE falhou/.test(l))})` : ''));
   else {
-    console.log(`versão leve: ${leve.w}x${leve.h}, ${leve.fps} quadros/s`);
+    console.log(`versão leve: ${leve.w}x${leve.h}, ${leve.fps} quadros/s; maior buraco na imagem ao ligar e trocar: ${leve.gap} ms`);
+    if (leve.gap > 700) fails.push(`a imagem ficou parada ${leve.gap} ms ao passar para a versão leve`);
     if (leve.h > 540 || leve.fps < 25) fails.push(`versão leve errada: ${leve.w}x${leve.h} a ${leve.fps} quadros/s`);
   }
+  const pv = json(a.lines, 'PREVIA');
+  if (!pv || pv.cheia < 1000 || pv.parada > 640 || !pv.quieta || pv.volta < 1000) fails.push(`a prévia não desligou ou não voltou (${JSON.stringify(pv)})`);
+  else console.log(`própria prévia: desligada fica só uma cópia de ${pv.parada} pixels de largura; de volta em ${pv.ms} ms`);
   if (!b.lines.includes('CHEIA de volta')) fails.push('não voltou para a cheia depois da miniatura');
 
   console.log(fails.length ? `\nTESTE DA NATIVA DIRETA FALHOU: ${fails.join('; ')}` : '\nTESTE DA NATIVA DIRETA PASSOU');

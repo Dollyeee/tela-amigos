@@ -81,10 +81,12 @@ window.Helper = (() => {
       if (opts.crop) target.crop = opts.crop; // só uma área da tela (frações 0..1)
       return request({
         cmd: 'video-start', target, fps: opts.fps, kbps: opts.kbps, maxWidth: opts.maxWidth, maxHeight: opts.maxHeight,
-        codec: opts.codec || 'h264', light: opts.light || undefined,
+        codec: opts.codec || 'h264',
       }, 'video-started', 15000);
     },
     videoStop: () => request({ cmd: 'video-stop' }, 'video-stopped'),
+    // liga a versão leve da transmissão em andamento (um segundo encoder em cima da mesma captura)
+    videoLightStart: (o) => request({ cmd: 'video-light-start', maxWidth: o.maxWidth, maxHeight: o.maxHeight, fps: o.fps, kbps: o.kbps }, 'video-light-started', 10000),
     // refaz só a captura (o encoder continua): mode 'same' ou 'other' (troca o método do Windows)
     videoRecapture: (mode) => request({ cmd: 'video-recapture', mode }, 'video-recaptured', 10000),
     // keyframe vai para todos os amigos (um encoder só) e é grande: pedidos juntos viram um só,
@@ -105,6 +107,8 @@ window.Helper = (() => {
     // "Método de apresentação Vulkan/OpenGL" da NVIDIA para um jogo: action get | on | auto (elevate: pode pedir a
     // permissão de administrador do Windows, se o driver exigir)
     nvPresent: (exe, action = 'get', elevate = false) => request({ cmd: 'nv-present', exe, action, elevate }, 'nv-present', elevate ? 90000 : 15000),
+    // quanto o app (estes processos) e a transmissão (o auxiliar) estão usando do PC (ver uso.js)
+    usage: (pids) => request({ cmd: 'usage', pids }, 'usage', 8000),
     gameWatch: (on) => request({ cmd: 'game-watch', on }, 'game-watch'),
     videoBitrate: (kbps, light) => send({ cmd: 'video-bitrate', kbps, light: light ? true : undefined }),
     sysStart: () => request({ cmd: 'sysaudio-start' }, 'sysaudio-started'),

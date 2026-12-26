@@ -798,6 +798,20 @@ html.zoom-x .topbar { padding-right: calc(150px / var(--zoom, 1)) !important; }
 html.zoom-x .window-drag { right: calc(150px / var(--zoom, 1)); }
 
 /* ---------- tour da primeira vez (tour.js): cores e letras do tema (tema-janelas.css) ---------- */
+.uso { position: fixed; top: 70px; right: 18px; z-index: 9; width: max-content; min-width: 320px; box-sizing: border-box; padding: 9px 12px 10px; background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 10px 30px rgba(0, 0, 0, .35); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+#room.hidden ~ .uso { display: none; }
+.uso-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; cursor: grab; touch-action: none; user-select: none; }
+.uso-head:active { cursor: grabbing; }
+.uso-x { min-width: 0; min-height: 0; height: auto; margin: 0; padding: 0 5px; border: 0; background: none; box-shadow: none; color: var(--muted); font: inherit; font-size: 16px; line-height: 1.2; cursor: pointer; }
+.uso-x:hover { color: var(--text); background: none; }
+.uso-row { display: grid; grid-template-columns: minmax(max-content, 1fr) 48px 62px 48px 62px; padding: 1px 0; white-space: nowrap; }
+.uso-row > span { text-align: right; }
+.uso-row > .uso-name { text-align: left; padding-right: 8px; }
+.uso-cols, .uso-off, .uso-note { color: var(--muted); }
+.uso-pc { margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--line); }
+.uso-note { margin: 5px 0 0; max-width: 320px; }
+
 .tour { position: fixed; inset: 0; z-index: 2147483000; }
 .tour-spot { position: fixed; border-radius: 12px; pointer-events: none;
   box-shadow: 0 0 0 200vmax var(--j-dim, rgba(8, 10, 20, .45)), 0 0 0 200vmax rgba(0, 0, 0, .3), inset 0 0 0 2px var(--j-sel, var(--accent)); /* --j-sel: sempre uma cor (o --j-primary da Sessão é um degradê) */

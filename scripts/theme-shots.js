@@ -299,6 +299,13 @@ async function page(CFG) {
       await shot(`${t}-5-opcoes`);
       $('#room').classList.remove('opts-open');
       $('#side-opts').open = false;
+      // "Uso do PC" com números de mentira
+      if (window.Uso && want(`${t}-5e-uso`)) {
+        window.Helper.usage = async () => ({ type: 'usage', usage: { app: { cpu: 5.2, ram: 1230, gpu: 3.2, vram: 138 }, live: { cpu: 1.8, ram: 118, gpu: 20.5, vram: 46 }, pc: { cpu: 67.1, ram: 28482, gpu: 84, vram: 6855 }, ramTotal: 32693, vramTotal: 7957, card: 'Placa' } });
+        window.Uso.set(true);
+        await shot(`${t}-5e-uso`);
+        window.Uso.set(false);
+      }
       if (window.Tour && (want(`${t}-5b-tour-sala`) || want(`${t}-5c-tour-telas`) || want(`${t}-5d-tour-opcoes`))) {
         await tourAt('sala', 1);
         await shot(`${t}-5b-tour-sala`);

@@ -31,6 +31,9 @@ contextBridge.exposeInMainWorld('native', {
   theme: (t) => ipcRenderer.send('theme:set', t),
   uiZoom: (z) => ipcRenderer.invoke('ui:zoom', z), // tamanho da interface (sem valor: só lê)
   focusWindow: () => ipcRenderer.invoke('window:focus'),
+  windowSeen: () => ipcRenderer.invoke('window:seen'),               // false = minimizada ou escondida na bandeja
+  onWindowSeen: (cb) => ipcRenderer.on('window:seen', (_e, seen) => cb(!!seen)),
+  appPids: () => ipcRenderer.invoke('app:pids'),                     // os processos do app, para o "Uso do PC"
   trayStatus: (s) => ipcRenderer.send('tray:status', s),
   saveClip: (name, buffer) => ipcRenderer.invoke('clip:save', name, buffer),
   recOpen: (name) => ipcRenderer.invoke('rec:open', name),

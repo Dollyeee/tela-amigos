@@ -109,10 +109,11 @@ async function buildRendererDiag() {
     ` captura=${(s.native && state.nativeStats && state.nativeStats.capture) || s.capture || '-'} pisoQP=${s.minQp || 'sem'} modoLeve=${!!state.lightMode}` +
     ` codificacao=${s.direct ? 'helper' : s.encSeen || '?'}${s.soft ? ` NO PROCESSADOR (${s.soft})` : ''}` : ''}`);
   if (s && s.direct) {
-    lines.push(`versão leve: ${s.videoLight ? `ligada ${s.lightKbps} kb/s; recebem: ${[...state.peers.values()].filter((p) => p.sendLayer === 1).map((p) => `${p.name}${Date.now() < (p.weakUntil || 0) ? ' (rede fraca)' : ''}`).join(', ') || 'ninguém'}`
+    lines.push(`versão leve: ${s.videoLight && s.lightState !== 'on' ? (s.lightState === 'starting' ? 'ligando' : 'pronta, ninguém precisou ainda') : s.videoLight ? `ligada ${s.lightKbps} kb/s; recebem: ${[...state.peers.values()].filter((p) => p.sendLayer === 1).map((p) => `${p.name}${Date.now() < (p.weakUntil || 0) ? ' (rede fraca)' : ''}`).join(', ') || 'ninguém'}`
       : `desligada${window.NativeVideo.dbg.lightErr ? ` (${window.NativeVideo.dbg.lightErr})` : ''}`}`);
   }
   if (state.nativeStats) lines.push(`helper=${safeJson(state.nativeStats)}`);
+  if (window.Uso.last()) lines.push(`uso do PC=${safeJson(window.Uso.last())}`);
   if (s && s.direct) {
     lines.push(`bitrate da direta: alvo=${state.nativeKbps} kb/s rede=${state.netInfo.level}${state.netInfo.why ? ` (${state.netInfo.why})` : ''} ` +
       `bandaEstimadaMín=${state.netInfo.avail ? Math.round(state.netInfo.avail) : '?'} kb/s`);
@@ -2172,7 +2173,11 @@ async function doApplySendParams(peer) {
   }
   // "Nativa direta" com a versão leve: quem vê em miniatura, escolheu 540p ou menos ou está com a rede fraca recebe a
   // leve (cada camada tem a sua trilha vazia; trocar de trilha recomeça o envio dele num keyframe da camada nova)
-  const layer = native && share.videoLight && wantVideo && wantsLight(peer) ? 1 : 0;
+  // (ela só é ligada quando alguém precisa. Enquanto liga, quem já está vendo a cheia continua nela, sem congelar; quem
+  // ainda não recebe nada espera a leve: a cheia por um instante encheria justo a rede fraca)
+  const needLight = !!(native && share.videoLight && wantVideo && wantsLight(peer));
+  if (needLight) ensureLight(share);
+  const layer = needLight && !(share.lightState === 'starting' && vSender.track === share.video) ? 1 : 0;
   if (native && wantVideo && (peer.sendLayer || 0) !== layer) console.log(`versão leve: ${peer.name} passa a receber a ${layer ? 'leve' : 'cheia'}`);
   peer.sendLayer = wantVideo ? layer : 0;
   const sendVideo = layer === 1 ? share.videoLight : wantVideo;
@@ -2261,6 +2266,28 @@ async function doApplySendParams(peer) {
 const LIGHT = { maxWidth: 960, maxHeight: 540, fps: 30 };
 function lightKbps(codec) { return codec === 'h264' ? 1800 : 1300; } // teto da leve (o encoder começa nele)
 function lightLayerOn() { return localStorage.getItem('lightLayer') !== '0'; }
+// Liga o segundo encoder na primeira vez que alguém precisa da leve (share.lightState: off -> starting -> on). Antes ele
+// abria junto com toda transmissão e ficava ocupando memória da placa mesmo sem ninguém usar. Depois de ligado fica até o
+// fim da transmissão: desligar encoder no meio do jogo já travou a placa de um amigo.
+function ensureLight(share) {
+  if (share.lightState !== 'off') return;
+  share.lightState = 'starting';
+  const t0 = performance.now();
+  window.NativeVideo.startLight(share.lightKbps).then(() => {
+    if (state.share !== share || share.lightState !== 'starting') return;
+    share.lightState = 'on';
+    console.log(`versão leve: ligada em ${Math.round(performance.now() - t0)} ms`);
+    for (const p of state.peers.values()) applySendParams(p);
+  }).catch((e) => lightFailed(share, e.message));
+}
+// a placa não abriu o segundo encoder, ou ele parou no meio: todo mundo recebe a cheia
+function lightFailed(share, why) {
+  if (state.share !== share || !share.videoLight) return;
+  console.warn(`versão leve indisponível (${why}): todos recebem a cheia`);
+  share.videoLight = null;
+  share.lightState = 'failed';
+  for (const p of state.peers.values()) applySendParams(p);
+}
 // recebe a leve: vê a minha tela em miniatura, escolheu 540p ou menos, ou está com a rede fraca (markWeak)
 function wantsLight(peer) {
   return peer.theyWant === 'thumb' || (peer.theyWantH > 0 && peer.theyWantH <= 540) || Date.now() < (peer.weakUntil || 0);
@@ -2998,6 +3025,7 @@ async function startShareInner(overrides) {
     // a versão leve da direta (2ª qualidade): a trilha vazia da camada 1, quando o helper abriu o segundo encoder
     videoLight: nativeInfo && direct && nativeInfo.light ? nativeInfo.lightTrack : null,
     lightKbps: nativeInfo && direct && nativeInfo.light ? lightKbps(nativeInfo.codec) : 0,
+    lightState: nativeInfo && direct && nativeInfo.light ? (nativeInfo.lightReady ? 'on' : 'off') : '', // ver ensureLight
     sourceName: src.crop ? `${src.name} (área)` : src.name,
     source: src,                         // para reiniciar a mesma tela se a captura cair
     native: !!nativeInfo,                // captura feita pelo helper
@@ -3411,7 +3439,7 @@ setInterval(() => { adaptNativeBitrate().catch((e) => console.warn('bitrate da d
 // bitrate da versão leve: 85% da pior estimativa de banda entre quem está nela (entre 500 kb/s e o teto), mudando no
 // máximo a cada 3 s e só quando a diferença passa de 15%
 function lightBitrate(share, bwe) {
-  if (!share.videoLight || !share.lightKbps) return;
+  if (!share.videoLight || !share.lightKbps || share.lightState === 'off' || share.lightState === 'starting') return;
   const top = lightKbps(share.codec || 'h264');
   const want = isFinite(bwe) ? Math.round(Math.max(500, Math.min(top, bwe * 0.85))) : top;
   const now = performance.now();
@@ -4129,6 +4157,7 @@ async function toggleReplay(id) {
     }
     on = window.Clips.toggle(id, stream, tileName(id), opts);
   }
+  if (id === 'me') updatePreview();
   if (tile) tile.el.classList.toggle('replaying', on);
   toast(on
     ? `Replay ligado na tela de ${tileName(id)}: a partir de agora dá para salvar os últimos 30 s (Ctrl+Shift+C).`
@@ -4274,6 +4303,7 @@ async function toggleRecording(id) {
     if (tile) { tile.el.classList.remove('recording'); tile.recBadge && tile.recBadge.remove(); tile.recBadge = null; }
     if (r) toast(`Gravação salva (${fmtDuration(r.seconds)}, ${fmtSize(r.bytes)}) em Vídeos\\Tela Amigos.`);
     else toast('A gravação terminou sem imagem (nada foi salvo).', 'error');
+    if (id === 'me') updatePreview();
     return;
   }
   const stream = tileStream(id);
@@ -4290,6 +4320,7 @@ async function toggleRecording(id) {
     } catch (e) { console.warn('áudio do PC na gravação', e); }
   }
   if (!window.Clips.startRecording(id, stream, tileName(id), opts)) { toast('Não deu para começar a gravação.', 'error'); return; }
+  if (id === 'me') updatePreview();
   const openErr = await window.Clips.recReady(id);
   if (openErr) {
     await window.Clips.stopRecording(id).catch(() => {});
@@ -4703,6 +4734,11 @@ function onHelperEvent(msg) {
     console.warn(`AudioHelper: ${msg.message}`);
     state.nativeStuck = String(msg.message || '').slice(0, 160);
     if (state.share && state.share.native) recoverShare('a placa de vídeo travou');
+  }
+  // só a versão leve parou: quem estava nela passa para a cheia (antes ficava com a imagem congelada)
+  if (msg.type === 'video-light-error' && state.share && state.share.videoLight) {
+    window.NativeVideo.dropLight(msg.message);
+    lightFailed(state.share, msg.message);
   }
   if ((msg.type === 'video-error' || msg.type === 'helper-exit') && state.share && state.share.native) {
     recoverShare(msg.type === 'video-error' ? msg.message : 'o auxiliar de captura fechou');
@@ -5810,9 +5846,20 @@ function toggleFullscreen(el) {
   else el.requestFullscreen().catch(() => {});
 }
 
+// Alguém está usando a minha prévia? Sem uso, no envio direto o decodificador dela fecha e devolve a memória da placa.
+// O replay e a gravação da minha tela e a janelinha (picture-in-picture) usam a prévia mesmo com a janela minimizada ou
+// com o jogo aberto (antes o jogo desligava a prévia também para eles, e o clipe ficava parado).
+state.windowSeen = true;
+function previewNeeded() {
+  if (window.Clips.isOn('me') || window.Clips.isRecording('me') || state.pipId === 'me') return true;
+  return state.windowSeen && !state.hidden.has('me') && !(state.gaming && localStorage.getItem('gamehide') !== '0');
+}
+function updatePreview() {
+  if (state.share && state.share.native) window.NativeVideo.setPreview(previewNeeded());
+}
+
 function hideTile(id) {
   state.hidden.add(id);
-  if (id === 'me') window.NativeVideo.setPreview(false); // não gasta decodificando a prévia
   if (state.focusId === id) state.focusId = null;
   if (state.pipId === id && document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
   render();
@@ -5820,7 +5867,6 @@ function hideTile(id) {
 
 function showTile(id) {
   state.hidden.delete(id);
-  if (id === 'me') window.NativeVideo.setPreview(true);
   render();
 }
 
@@ -5882,7 +5928,7 @@ function render() {
 
   // jogando em tela cheia: a sua prévia some (economiza decodificação/desenho na placa)
   const hideMeForGame = !!(state.gaming && state.share && localStorage.getItem('gamehide') !== '0');
-  if (state.share && state.share.native) window.NativeVideo.setPreview(!hideMeForGame && !state.hidden.has('me'));
+  updatePreview();
   const allVisible = state.order.filter((id) => isSharing(id) && !state.hidden.has(id) && !(id === 'me' && hideMeForGame));
   // sua prévia vira uma janelinha no canto quando há telas de amigos para ver
   const meMini = state.meMini && allVisible.includes('me') && allVisible.some((id) => id !== 'me');
@@ -6922,7 +6968,11 @@ function initRoomUi() {
   };
   $('#opt-gamebuffer').checked = localStorage.getItem('gamebuffer') !== '0';
   $('#opt-gamebuffer').onchange = () => { localStorage.setItem('gamebuffer', $('#opt-gamebuffer').checked ? '1' : '0'); applyPlayoutBuffer(); };
+  window.Uso.init({ seen: () => state.windowSeen, sharing: () => !!state.share, inApp: () => !!state.share && !state.share.direct });
   // teclas globais (funcionam com o jogo em primeiro plano)
+  const onSeen = (seen) => { if (state.windowSeen !== seen) { state.windowSeen = seen; updatePreview(); } };
+  window.native.onWindowSeen(onSeen);
+  window.native.windowSeen().then(onSeen).catch(() => {});
   window.native.onHotkey((action) => {
     if ($('#room').classList.contains('hidden')) return;
     if (action === 'share') {

@@ -286,6 +286,9 @@ function createWindow() {
     if (trailWin && !trailWin.isDestroyed()) trailWin.destroy();
     if (regionWin && !regionWin.isDestroyed()) regionWin.destroy();
   });
+  // Minimizada (ou escondida na bandeja) ninguém vê a janela: a página para de decodificar a própria prévia. (O
+  // document.hidden não serve: com o backgroundThrottling desligado ele nunca muda.)
+  for (const ev of ['minimize', 'restore', 'hide', 'show']) win.on(ev, () => safeSend(win.webContents, 'window:seen', windowSeen()));
   // a cada carregamento (inclusive recarga) a página ganha um canal novo com o helper
   win.webContents.on('did-finish-load', connectRendererToHelper);
   // a interface travou/fechou (falta de memória, placa de vídeo reiniciada...): registra e
@@ -352,6 +355,11 @@ function createWindow() {
     if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
   });
 }
+
+// (janela de teste escondida conta como vista: os testes conferem a prévia)
+function windowSeen() { return !!win && !win.isDestroyed() && !win.isMinimized() && (win.isVisible() || !!process.env.TELA_TEST_HIDDEN); }
+ipcMain.handle('window:seen', () => windowSeen());
+ipcMain.handle('app:pids', () => app.getAppMetrics().map((m) => m.pid)); // para o "Uso do PC" (uso.js)
 
 ipcMain.handle('net:info', () => ({ ips: localIPs(), port: SIGNAL_PORT }));
 

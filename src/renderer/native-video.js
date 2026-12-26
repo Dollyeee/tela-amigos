@@ -181,6 +181,7 @@ window.NativeVideo = (() => {
   let pushKey = null;   // teste sintético: pedido de keyframe vai para o gerador do teste
   let pushKeyLight = null; // (o mesmo, da versão leve)
   let lightOn = false;  // a versão leve está saindo do helper
+  let lightOpts = null; // o que pedir ao helper quando alguém precisar dela (startLight)
   let traceCb = null;
   // cada camada: a trilha vazia (o gerador e quem escreve nele) e o ritmo dela
   //   altSize: AV1, alterna o tamanho da trilha vazia para o Chromium gerar um keyframe
@@ -228,10 +229,36 @@ window.NativeVideo = (() => {
   }
   function makePreviewDecoder() {
     decoder = new VideoDecoder({
-      output: (f) => { if (previewWriter && (previewOn || !inject)) previewWriter.write(f).catch(() => f.close()); else f.close(); },
+      output: (f) => {
+        if (parking) { parkPreview(f); return; }
+        if (previewWriter && (previewOn || !inject)) previewWriter.write(f).catch(() => f.close()); else f.close();
+      },
       error: (e) => { console.warn('decodificação', e); decoderReady = false; requestKey(); },
     });
     decoderReady = false;
+  }
+
+  // Prévia desligada no envio direto: fecha o decodificador e devolve a memória da placa (com jogo aberto é justo quando
+  // ela faz falta). Só fechar não basta: a última imagem continua no <video>, e um quadro vivo segura TODOS os do
+  // decodificador (medido em AV1 1080p: 40 MB que não voltavam). Então a última imagem é trocada por uma cópia pequena, fora da
+  // placa; ela também é o que aparece por um instante quando a prévia volta, até chegar o quadro-chave.
+  let parking = 0;      // esperando o próximo quadro para fazer a cópia (o timer do plano B)
+  let parkCanvas = null;
+  function parkPreview(f) {
+    clearTimeout(parking); parking = 0;
+    try {
+      if (previewWriter) {
+        const c = parkCanvas || (parkCanvas = new OffscreenCanvas(480, 270));
+        if (f) { const w = 480, h = Math.max(2, Math.round((480 * f.displayHeight) / f.displayWidth) & ~1); if (c.width !== w || c.height !== h) { c.width = w; c.height = h; } }
+        const g = c.getContext('2d', { willReadFrequently: true }); // (fica na memória comum, não na da placa)
+        if (f) g.drawImage(f, 0, 0, c.width, c.height);
+        const small = new VideoFrame(c, { timestamp: f ? f.timestamp + 1 : Math.round(performance.now() * 1000) });
+        previewWriter.write(small).catch(() => small.close());
+      }
+    } catch (e) { dbg.previewErr = String(e && e.message || e); }
+    if (f) f.close();
+    try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch {}
+    decoder = null; decoderReady = false;
   }
 
   function onFrame(buf) {
@@ -242,7 +269,7 @@ window.NativeVideo = (() => {
 
     // decodifica nosso próprio stream: vira a prévia local e, no modo adaptativo,
     // também a trilha que o WebRTC recodifica para cada amigo (então nunca pode parar)
-    if (previewOn || !inject) {
+    if (previewOn || !inject || parking) {
       if (!decoder || decoder.state === 'closed') makePreviewDecoder();
       if (!decoderReady && key) {
         // H.265: perfil Main, nível 5.1 (cobre até 4K60); AV1: Main, nível 5.1; H.264: lido do SPS
@@ -321,8 +348,9 @@ window.NativeVideo = (() => {
   // opts.inject = false: o WebRTC recodifica a trilha decodificada (adaptativo, padrão)
   // opts.codec: 'hevc' (H.265) ou 'h264'. opts.synthetic: teste automático, os quadros vêm de
   // push() em vez do helper (mesmo formato: [key][timestamp 8 bytes][Annex-B])
-  // opts.light: { maxWidth, maxHeight, fps, kbps } pede também a versão leve (só no envio direto); a resposta diz se ela
-  // saiu (light, lightTrack: a trilha vazia da camada 1). No teste sintético os quadros dela vêm de pushLight()
+  // opts.light: { maxWidth, maxHeight, fps } deixa pronta também a versão leve (só no envio direto): a resposta traz a
+  // trilha vazia dela (light, lightTrack), mas o segundo encoder só abre no startLight(), quando alguém precisa: parado
+  // ele ocupava memória da placa à toa. No teste sintético ela já nasce ligada e os quadros vêm de pushLight()
   async function start(opts) {
     await stop();
     ensureWorker();
@@ -346,32 +374,24 @@ window.NativeVideo = (() => {
         l.writer = l.generator.writable.getWriter();
       }
     }
-    lightOn = wantLight;
+    lightOn = wantLight && !!opts.synthetic;
+    lightOpts = wantLight ? { maxWidth: opts.light.maxWidth, maxHeight: opts.light.maxHeight, fps: fpsLight } : null;
     previewGen = new MediaStreamTrackGenerator({ kind: 'video' });
     previewWriter = previewGen.writable.getWriter();
     makePreviewDecoder();
     running = true;
-    const light = () => (lightOn ? { light: true, lightTrack: lanes[1].generator } : { light: false, lightTrack: null });
+    const light = { light: wantLight, lightReady: lightOn, lightTrack: wantLight ? lanes[1].generator : null };
     if (opts.synthetic) {
       return { track: inject ? lanes[0].generator : previewGen, preview: new MediaStream([previewGen]), width: opts.width, height: opts.height,
-        encoder: 'teste', codec, push: (u8) => onFrame(u8), pushLight: (u8) => onLightFrame(u8), ...light() };
+        encoder: 'teste', codec, push: (u8) => onFrame(u8), pushLight: (u8) => onLightFrame(u8), ...light };
     }
     window.Helper.onVideo((ab) => onFrame(new Uint8Array(ab)));
     window.Helper.onVideoLight((ab) => onLightFrame(new Uint8Array(ab)));
-    const { inject: _i, ...helperOpts } = opts;
-    if (!wantLight) delete helperOpts.light;
+    const { inject: _i, light: _l, ...helperOpts } = opts;
     const res = await window.Helper.videoStart(helperOpts);
     if (res.type !== 'video-started') {
       await stop();
       throw new Error(res.message || 'falha ao iniciar a captura nativa');
-    }
-    // a placa não abriu o segundo encoder (ou o helper é antigo): segue só com a camada cheia
-    if (wantLight && !res.light) {
-      lightOn = false;
-      dbg.lightErr = res.lightError || 'sem resposta';
-      try { lanes[1].writer.close(); } catch {}
-      try { lanes[1].generator.stop(); } catch {}
-      lanes[1].writer = lanes[1].generator = null;
     }
     if (!inject) previewGen.contentHint = 'motion';
     return {
@@ -379,8 +399,29 @@ window.NativeVideo = (() => {
       preview: new MediaStream([previewGen]),
       width: res.width, height: res.height, encoder: res.encoder, codec: res.codec || 'h264', minQp: res.minQp || 0,
       adapter: res.adapter || '', capture: res.capture || '', // placa de vídeo e método da captura (diagnóstico)
-      lightWidth: res.lightWidth || 0, lightHeight: res.lightHeight || 0, ...light(),
+      ...light,
     };
+  }
+
+  // Alguém precisa da versão leve: abre o segundo encoder no helper. Dá erro se a placa não abrir (segue só a cheia).
+  async function startLight(kbps) {
+    const l = lanes[1], w = l.writer;
+    if (!running || !inject || !w || !lightOpts) throw new Error('esta transmissão não tem versão leve');
+    if (lightOn) return;
+    lightOn = true; // já: o primeiro quadro (o quadro-chave) pode chegar antes da resposta
+    const res = await window.Helper.videoLightStart({ ...lightOpts, kbps });
+    if (l.writer !== w) throw new Error('a transmissão mudou');
+    if (res.type !== 'video-light-started') { dropLight(res.message || 'sem resposta'); throw new Error(dbg.lightErr); }
+    dbg.lightErr = null;
+  }
+  // a versão leve não abriu, ou o encoder dela parou no meio: a transmissão segue só com a camada cheia
+  function dropLight(why) {
+    const l = lanes[1];
+    lightOn = false;
+    dbg.lightErr = why || 'parou';
+    try { l.writer && l.writer.close(); } catch {}
+    try { l.generator && l.generator.stop(); } catch {}
+    l.writer = l.generator = null;
   }
 
   // Refaz só a captura no helper, com o encoder ligado (jogo em tela cheia que parou a captura do Windows): a
@@ -402,6 +443,7 @@ window.NativeVideo = (() => {
     const old = lanes.map((l) => { clearTimeout(l.extraTimer); const o = { w: l.writer, g: l.generator }; l.extraTimer = l.writer = l.generator = null; return o; });
     const pw = previewWriter, pg = previewGen, d = decoder;
     previewWriter = previewGen = decoder = null;
+    clearTimeout(parking); parking = 0;
     decoderReady = false;
     if (worker) worker.postMessage({ type: 'reset' });
     if (was) { try { await window.Helper.videoStop(); } catch {} }
@@ -426,8 +468,11 @@ window.NativeVideo = (() => {
   function setLayer(peerId, layer) { ensureWorker().postMessage({ type: 'layer', id: peerId, layer: layer === 1 ? 1 : 0 }); }
   const hasLight = () => running && inject && lightOn;
   function setPreview(on) {
+    if (on && parking) { clearTimeout(parking); parking = 0; previewOn = on; return; } // nem chegou a desligar
     if (on && !previewOn) { decoderReady = false; window.Helper.videoKey(); }
     previewOn = on;
+    // no próximo quadro que sair do decodificador (ou logo, se não sair nenhum) guarda a cópia e fecha
+    if (!on && inject && decoder && !parking) parking = setTimeout(() => parkPreview(null), 500);
   }
 
   // pedido de keyframe (no teste automático vai para o gerador do teste); layer 1: o da versão leve
@@ -438,5 +483,5 @@ window.NativeVideo = (() => {
   // diagnóstico (testes): liga o registro quadro a quadro do transform e devolve o que foi registrado
   function trace(on) { ensureWorker().postMessage({ type: 'trace', on }); }
   function traceDump() { return new Promise((r) => { traceCb = r; ensureWorker().postMessage({ type: 'trace', dump: true }); }); }
-  return { start, stop, recapture, attach, setMode, remove, setLayer, hasLight, setPreview, key, isRunning: () => running, dbg, trace, traceDump };
+  return { start, stop, recapture, startLight, dropLight, attach, setMode, remove, setLayer, hasLight, setPreview, key, isRunning: () => running, dbg, trace, traceDump };
 })();
