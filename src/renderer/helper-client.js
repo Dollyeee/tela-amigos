@@ -71,7 +71,10 @@ window.Helper = (() => {
 
   return {
     list: () => request({ cmd: 'list' }, 'list'),
-    audioStart: (mode, pid, device) => request({ cmd: 'start', mode, pid, device }, 'started'),
+    audioStart: (mode, pid, device, block) => request({ cmd: 'start', mode, pid, device, block }, 'started'),
+    // programas que não vão no "Todo o som do PC" (ver bloqueio.js); vale na hora se já estiver transmitindo
+    audioBlock: (exes) => send({ cmd: 'audio-block', exes }),
+    audioSources: () => request({ cmd: 'audio-sources' }, 'audio-sources'),
     audioGain: (exe, gain) => send({ cmd: 'audio-gain', exe, gain }),
     mediaKey: (key) => send({ cmd: 'media-key', key }),
     mixerApps: () => request({ cmd: 'mixer-apps' }, 'mixer-apps', 5000),

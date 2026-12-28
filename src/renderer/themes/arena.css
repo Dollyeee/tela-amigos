@@ -360,6 +360,7 @@ html[data-theme="arena"] {
   .modal-head h2 { font: italic 800 30px/1 var(--bc); letter-spacing: .02em; text-transform: uppercase; }
   .modal-foot { border: none; padding: 14px 26px 18px; gap: 0; }
   .modal-foot span { font-size: 13px; }
+  #share-note { padding-right: 16px; }
   .modal-foot button { height: 44px; padding: 0 26px; font-size: 17px; margin-left: -6px; }
   #btn-start-share { height: 48px; padding: 0 30px; font-size: 20px; }
   #btn-region::before, #btn-start-share::before { content: ''; display: inline-block; width: 17px; height: 17px; margin-right: 10px; vertical-align: -3px; background: currentColor;

@@ -51,6 +51,30 @@
     if (b && window.ThemePicker) window.ThemePicker.mark(b);
   }
 
+  // passo a passo de uma mecânica: um print por passo, com o lugar de clicar marcado (scripts/news-prints.js)
+  function howTo(h) {
+    const box = make('div', 'news-how');
+    box.appendChild(make('h4', 'news-how-title', h.title));
+    const steps = make('div', 'news-steps');
+    h.steps.forEach((s, i) => {
+      const fig = make('figure', 'news-step');
+      fig.title = 'Clique para aumentar ou diminuir';
+      fig.onclick = () => fig.classList.toggle('big');
+      const img = document.createElement('img');
+      img.src = `news/${s.img}.jpg`;
+      img.alt = s.text.replace(/\*\*/g, '');
+      img.loading = 'lazy';
+      img.draggable = false;
+      img.onerror = () => img.remove(); // sem o print, fica o texto do passo
+      const cap = make('figcaption');
+      cap.append(make('span', 'news-step-n', String(i + 1)), make('span', '', s.text));
+      fig.append(img, cap);
+      steps.appendChild(fig);
+    });
+    box.appendChild(steps);
+    return box;
+  }
+
   // a galeria de temas aparece uma vez só, mesmo quando mais de uma versão pede (quem pulou versões)
   let galleryShown = false;
   function entry(e) {
@@ -59,11 +83,18 @@
     s.appendChild(make('h3', 'news-title', e.title));
     if (e.text) s.appendChild(make('p', 'news-text', e.text));
     if (e.themes && !galleryShown && window.Themes && window.Themes.list.length > 1) { galleryShown = true; s.appendChild(gallery()); }
-    if (e.items && e.items.length) {
+    const list = (items) => {
       const ul = make('ul', 'news-list');
-      for (const it of e.items) ul.appendChild(make('li', '', it));
-      s.appendChild(ul);
-    }
+      for (const it of items) ul.appendChild(make('li', '', it));
+      if (items.length) s.appendChild(ul);
+    };
+    const items = e.items || [];
+    if (e.how && e.how.length) { // o último item ('toddy bucha') continua fechando a versão, depois do passo a passo
+      list(items.slice(0, -1));
+      for (const h of e.how) s.appendChild(howTo(h));
+      s.appendChild(make('p', 'news-how-note', 'Os prints são do tema Clássico. No seu tema, a cara e o lugar dos botões podem mudar um pouco.'));
+      list(items.slice(-1));
+    } else list(items);
     return s;
   }
 

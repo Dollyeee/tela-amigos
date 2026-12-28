@@ -340,6 +340,7 @@ input[type=range] { padding: 0; accent-color: var(--accent); }
 .mixer-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 .mixer-name { width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mixer-row input { flex: 1; }
+.mixer-block { align-self: flex-start; }
 .mixer-pct { width: 44px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
 
 /* gravação longa */
@@ -404,7 +405,7 @@ input[type=range] { padding: 0; accent-color: var(--accent); }
 .tile.swapped::after { content: '2ª tela'; position: absolute; top: 8px; left: 8px; z-index: 3; font-size: 11px; padding: 2px 7px;
   border-radius: 6px; background: rgba(108, 124, 255, .85); pointer-events: none; }
 /* modal no modo "2ª tela": só a escolha da fonte */
-#share-modal.second .settings, #share-modal.second #btn-region, #share-modal.second #btn-region-clear { display: none !important; }
+#share-modal.second .settings, #share-modal.second #btn-block, #share-modal.second #btn-region, #share-modal.second #btn-region-clear { display: none !important; }
 /* foto da tela: piscada */
 .tile.flash::before { content: ''; position: absolute; inset: 0; background: #fff; z-index: 6; pointer-events: none; animation: shotflash .35s ease-out forwards; }
 @keyframes shotflash { from { opacity: .7; } to { opacity: 0; } }
@@ -735,6 +736,19 @@ html:is([data-theme="classico"], :not([data-theme])) :is(.theme-only, .enh-seg, 
 /* dentro da sala o rodapé é só a versão e a atualização; "Novidades" fica na tela de entrada */
 #room:not(.hidden) ~ .app-version #btn-news, #room:not(.hidden) ~ .app-version #btn-tour { display: none; }
 .news-card { width: min(880px, 94vw); }
+/* "Bloquear sons" (bloqueio.js): janela pequena com uma chave por programa */
+#block-modal { z-index: 18; } /* abre também por cima do painel de Ajustes (15) */
+.block-card { width: min(560px, 94vw); }
+.block-help { margin: 0; font-size: 13px; line-height: 1.45; }
+.block-help + .block-help { margin-top: 4px; }
+.block-list { display: flex; flex-direction: column; margin: 12px 0; }
+.block-row.sound-toggle.switch { justify-content: space-between; gap: 14px; margin: 0; padding: 7px 0; font-size: 14px; line-height: 1.3; color: inherit; }
+.block-row + .block-row { border-top: 1px solid var(--line); }
+.block-row > span { flex: 1; min-width: 0; }
+.block-row b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.block-row small { display: block; font-size: 12px; }
+.block-row:has(input:disabled), .block-row input:disabled { cursor: default; }
+.block-row input:disabled { opacity: .55; }
 .news-body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px 20px; }
 .news-entry + .news-entry { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--line); }
 .news-kicker { margin: 0 0 4px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
@@ -764,6 +778,17 @@ html:is([data-theme="classico"], :not([data-theme])) :is(.theme-only, .enh-seg, 
 .theme-card .news-themes { margin: 4px 0 6px; }
 .news-list { display: flex; flex-direction: column; gap: 6px; margin: 14px 0 0; padding-left: 20px; font-size: 13.5px; line-height: 1.45; }
 .news-list li::marker { color: var(--accent-2); }
+/* passo a passo com prints: dois por linha, cada um com o número e o que fazer */
+.news-how { margin-top: 18px; }
+.news-how-title { margin: 0 0 10px; font-size: 15px; line-height: 1.3; font-weight: 700; }
+.news-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.news-step { margin: 0; min-width: 0; cursor: zoom-in; }
+.news-step.big { grid-column: 1 / -1; cursor: zoom-out; }
+.news-step img { display: block; width: 100%; aspect-ratio: 8 / 5; border: 1px solid var(--line); border-radius: 8px; background: #0b0c10; }
+.news-step figcaption { display: flex; align-items: baseline; gap: 8px; margin-top: 7px; font-size: 13.5px; line-height: 1.4; }
+.news-step-n { flex: none; min-width: 20px; height: 20px; border-radius: 10px; background: #ff3d6e; color: #fff; font: 700 12px/20px "Segoe UI", system-ui, sans-serif; text-align: center; }
+.news-how-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
+@media (max-width: 620px) { .news-steps { grid-template-columns: 1fr; } }
 
 /* ---------- foto de perfil (foto.js) ---------- */
 /* a foto cobre a inicial; a bolinha do tema (forma, borda, sombra, recorte) continua em volta dela */

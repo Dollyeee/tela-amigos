@@ -154,6 +154,7 @@
       <div id="mixer" class="mixer hidden">
         <div class="mixer-head">Áudio que você transmite <span class="muted">· volume de cada app para os amigos</span></div>
         <div id="mixer-list" class="mixer-list"></div>
+        <button id="adj-block" class="mixer-block" title="Escolher programas que não vão no som da transmissão">Bloquear sons</button>
       </div>
       <div class="adjust-foot">
         <span class="muted"><span id="adj-budget" class="budget-info"></span><br>Resolução, FPS, prioridade e captura reiniciam só a captura (menos de 1 s).</span>
@@ -194,6 +195,7 @@
           <div class="opt-group">Minha transmissão</div>
           <label class="sound-toggle switch" title="Só na sala online. A tela vai direto para cada amigo e, quando o seu upload não dá conta de mandar uma cópia para cada um (ou a conexão direta com alguém cai), passa a ir uma vez só para o servidor de vídeo, que repassa para todos. Assim o limite grátis do mês dura mais."><span>Servidor de vídeo quando precisar (beta)</span><input type="checkbox" id="opt-sfu"></label>
           <label class="sound-toggle switch" title="Deixa os amigos darem play/pausa no vídeo que você está transmitindo (YouTube, Spotify, VLC...). Usa a tecla de mídia do Windows."><span>Amigos controlam play/pausa</span><input type="checkbox" id="opt-mediactl"></label>
+          <label class="sound-toggle switch" title="Na captura que se adapta à rede, quando a placa de vídeo não dá conta (jogo pesado), passa sozinho para a Nativa direta, que pesa menos. Desligado, a captura que você escolheu fica, e no aperto a imagem baixa para 30 fps e até 720p."><span>Nativa direta se o PC apertar</span><input type="checkbox" id="opt-autodirect"></label>
           <label class="sound-toggle switch" title="Quando um jogo estiver em tela cheia, esconde a sua prévia para economizar placa de vídeo"><span>Esconder minha prévia ao jogar</span><input type="checkbox" id="opt-gamehide"></label>
           <label class="sound-toggle switch" title="Os clipes levam o som da transmissão e também tudo o que toca no seu PC (Discord, jogo, música)"><span>Clipes com o áudio do PC</span><input type="checkbox" id="opt-clipsys"></label>
           <div class="opt-group">No meu monitor, por cima do jogo</div>
@@ -352,9 +354,28 @@
 
       <footer class="modal-foot">
         <span id="share-note" class="muted"></span>
+        <button id="btn-block" class="hidden" title="Escolher programas que não vão no som da transmissão (além do Discord)">Bloquear sons</button>
         <button id="btn-region" class="hidden" title="Transmitir só um pedaço da tela (ex.: o mapa do jogo, metade de um ultrawide)">Escolher área...</button>
         <button id="btn-region-clear" class="hidden">Tela inteira</button>
         <button id="btn-start-share" class="primary" disabled>Compartilhar</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- "Bloquear sons": programas que ficam fora do "Todo o som do PC" (bloqueio.js). Abre por cima da janela de
+       compartilhar ou de Ajustes -->
+  <div id="block-modal" class="modal hidden">
+    <div class="modal-card news-card block-card">
+      <header class="modal-head"><h2>Bloquear sons</h2></header>
+      <div class="nettest-body news-body">
+        <p class="block-help">Marque os programas que os amigos <b>não</b> devem ouvir.</p>
+        <div id="block-list" class="block-list"></div>
+        <p class="muted block-help">Seu programa não aparece? Toque algum som nele.</p>
+        <p id="block-clips" class="muted block-help">Os seus clipes continuam gravando o som do PC inteiro.</p>
+      </div>
+      <footer class="modal-foot">
+        <span class="muted">Vale na hora e fica guardado para as próximas transmissões.</span>
+        <button id="block-ok" class="primary">Pronto</button>
       </footer>
     </div>
   </div>
@@ -418,6 +439,7 @@
   <script src="helper-client.js"></script>
   <script src="sdp.js"></script>
   <script src="audio.js"></script>
+  <script src="bloqueio.js"></script>
   <script src="native-video.js"></script>
   <script src="sfu.js"></script>
   <script src="netctl.js"></script>

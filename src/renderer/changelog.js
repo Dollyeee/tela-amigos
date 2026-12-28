@@ -11,7 +11,41 @@
 //   text   (opcional) um parágrafo de apresentação
 //   themes (opcional) true mostra a galeria de temas, com clique para trocar
 //   items  (opcional) lista de frases; **assim** fica em negrito
+//   how    passo a passo com prints de como chegar no que mudou (pedido do dono do app em 2026-12-28): um por mecânica,
+//          { title, steps: [{ img, text }] }, com img = nome do arquivo em news/ sem o .jpg. Os prints saem do
+//          `node scripts/news-prints.js <versão>`. Versão sem nada para a pessoa acessar (só consertos): how: []
 const CHANGELOG = [
+  {
+    v: '1.0.80',
+    title: 'Escolha os sons que não vão na transmissão',
+    items: [
+      '**Bloquear sons:** na hora de compartilhar, com "Todo o som do PC", o botão novo mostra os programas com som e você liga a chave dos que os amigos não devem ouvir (navegador, música, outro chat...). O Discord continua sempre de fora.',
+      'Dá para mudar com a transmissão no ar, em **Ajustes**, e vale na hora. A lista fica guardada para as próximas.',
+      '**O app não insiste mais em trocar para a Nativa direta.** Quando o PC aperta com um jogo pesado, ele passa sozinho para a Nativa direta, que pesa menos. Se você voltar em Ajustes, agora ele respeita até o fim da transmissão. Antes trocava de novo em segundos.',
+      '**Dá para desligar essa troca** em Opções → Nativa direta se o PC apertar. Desligada, a captura escolhida fica e, no aperto, a imagem baixa para 30 fps e até 720p.',
+      'Mexer na qualidade em Ajustes depois dessa troca não deixa mais a Nativa direta salva como se você tivesse escolhido.',
+      '**As novidades agora vêm com passo a passo em prints**, como os daqui de baixo.',
+      'toddy bucha',
+    ],
+    how: [
+      {
+        title: 'Como bloquear o som de um programa',
+        steps: [
+          { img: '1.0.80-sons-1', text: 'Na sala, clique em **Compartilhar tela**.' },
+          { img: '1.0.80-sons-2', text: 'Em Áudio, deixe **Todo o som do PC** e clique em **Bloquear sons**.' },
+          { img: '1.0.80-sons-3', text: 'Ligue a chave do programa que os amigos não devem ouvir e clique em **Pronto**.' },
+          { img: '1.0.80-sons-4', text: 'Já está transmitindo? O mesmo botão fica em **Ajustes**.' },
+        ],
+      },
+      {
+        title: 'Como desligar a troca para a Nativa direta',
+        steps: [
+          { img: '1.0.80-direta-1', text: 'Na sala, abra **Opções**.' },
+          { img: '1.0.80-direta-2', text: 'Em Minha transmissão, desligue **Nativa direta se o PC apertar**.' },
+        ],
+      },
+    ],
+  },
   {
     v: '1.0.79',
     title: 'Transmitir pesa bem menos na placa de vídeo',

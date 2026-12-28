@@ -435,6 +435,53 @@ async function pageA() {
     check('Ajustes > Aplicar: fica guardado para a próxima', state.settings.res === '1080' && state.settings.fps === 60 && $('#opt-res').value === '1080');
     $('#opt-audio').innerHTML = '<option value="none">Sem áudio</option>'; $('#opt-audio').value = 'none';
 
+    // ---------------------------------------------------------------- 4a) PC no limite: a troca automática para a Nativa direta
+    // (o aperto é de mentira: as estatísticas do auxiliar dizendo que ele descarta quadros)
+    {
+      const sw = $('#opt-autodirect'), warns = [], realWarn = console.warn;
+      let squeeze = false;
+      const press = setInterval(() => { if (squeeze) state.nativeStats = { dropped: 40, late: 3, captureFps: 60 }; }, 50);
+      const relax = async () => { squeeze = false; await sleep(80); state.nativeStats = null; state.lightMode = false; cpuStrikes = 0; };
+      const setAdj = (o) => { openAdjust(); if ($('#adjust-panel').classList.contains('hidden')) openAdjust(); for (const [k, v] of Object.entries(o)) $('#adj-' + k).value = v; return applyAdjust(); };
+      console.warn = (...a) => { warns.push(a.join(' ')); realWarn(...a); };
+      try {
+        check('PC no limite: desligada nas Opções, o botão mostra desligado', sw.checked === false);
+        const before = state.share;
+        squeeze = true;
+        await until(() => state.lightMode || state.share !== before, 12000, 'reação ao aperto').catch(() => {});
+        await sleep(2500);
+        check('PC no limite, troca desligada: a captura escolhida fica e entra o modo leve', state.share === before && !before.direct && state.lightMode, `direta=${!!state.share.direct} leve=${state.lightMode}`);
+        await relax();
+        sw.click();
+        check('PC no limite: ligar nas Opções fica guardado', localStorage.getItem('autoDirect') === '1');
+        squeeze = true;
+        await until(() => state.share && state.share.direct, 12000, 'troca automática').catch(() => {});
+        await relax();
+        check('PC no limite, troca ligada: passa para a direta sem mudar a escolha guardada', !!state.share && state.share.direct && state.share.autoDirect && state.settings.engine === 'native', state.settings.engine);
+        check('PC no limite: o registro diz o motivo', warns.some((w) => /trocando para nativa direta \(auxiliar em 1 s: 40 quadros descartados, 3 atrasados/.test(w)), warns.filter((w) => /limite/.test(w)).join(' | '));
+        await setAdj({ bitrate: 11 }); // mexeu só na qualidade, com a direta (automática) no ar
+        check('Ajustes depois da troca automática: a direta segue no ar, mas não vira a escolha guardada',
+          !!state.share && state.share.direct && state.share.settings.bitrate === 11 && state.settings.engine === 'native' && state.settings.bitrate === 11 && $('#opt-engine').value === 'native', state.settings.engine);
+        await setAdj({ engine: 'native', bitrate: 12 }); // voltou por conta própria
+        const back = state.share;
+        check('Ajustes depois da troca automática: dá para voltar para a adaptativa', !!back && !back.direct);
+        squeeze = true;
+        await until(() => state.lightMode || state.share !== back, 12000, 'reação ao aperto').catch(() => {});
+        await sleep(2500);
+        check('voltou nos Ajustes: o app não troca de novo nesta transmissão', state.share === back && !back.direct && state.lightMode, `direta=${!!state.share.direct} leve=${state.lightMode}`);
+        await relax();
+        await setAdj({ engine: 'native-direct' }); // agora é escolha da pessoa
+        check('Ajustes: escolher a direta na mão continua ficando guardado', state.share.direct && state.settings.engine === 'native-direct', state.settings.engine);
+        await setAdj({ engine: 'native' });
+      } finally {
+        clearInterval(press);
+        console.warn = realWarn;
+        await relax();
+        if (sw.checked) sw.click();
+        for (const q of state.peers.values()) applySendParams(q);
+      }
+    }
+
     // ---------------------------------------------------------------- 4b) quem codifica a transmissão adaptativa, medido de verdade
     // Normal: a placa de vídeo, sem aviso. Com TELA_TEST_ARGS=--disable-accelerated-video-encode (o Chromium sem a
     // placa, como no PC do Toddy no diagnóstico de 2026-11-12): percebe, avisa e conta para o amigo (conferido no B).
@@ -848,6 +895,63 @@ async function pageA() {
           /cabo virtual de microfone/.test(cabo) && /exceto Discord/.test(cabo) && !/cabo virtual/.test(jogo), `${cabo} | ${jogo}`);
       } finally {
         state.audioDevices = keepDevs; $('#opt-audio').innerHTML = keepHtml; $('#opt-audio').value = keepVal; selectedSource = keepSrc;
+      }
+    }
+
+    // ---------------------------------------------------------------- 4k) "Bloquear sons": a janela, o que fica guardado e o que vai para o auxiliar
+    // (programas de mentira; nenhum som é capturado: o início do som é trocado por um que só anota o pedido)
+    {
+      const H = window.Helper, B = window.SoundBlock, real = { src: H.audioSources, block: H.audioBlock, start: window.HelperAudio.start };
+      const keepHtml = $('#opt-audio').innerHTML, keepVal = $('#opt-audio').value, keepSrc = selectedSource, keepNote = $('#share-note').textContent;
+      const app = (exe, name, o) => ({ exe, name, never: false, opened: '', ...o });
+      let apps = [app('chrome.exe', 'Google Chrome'), app('discord.exe', 'Discord', { never: true }), app('jogo.exe', 'Jogo'), app('spotify.exe', 'Spotify')];
+      const sent = [], started = [];
+      H.audioSources = async () => ({ type: 'audio-sources', sources: apps });
+      H.audioBlock = (l) => { sent.push(l.join(',')); };
+      window.HelperAudio.start = async (...a) => { started.push(a); throw new Error('teste: o som do PC não pode ser capturado'); };
+      const row = (exe) => document.querySelector(`#block-list input[data-exe="${exe}"]`);
+      const btn = $('#btn-block'), shown = (e) => !e.classList.contains('hidden');
+      try {
+        localStorage.removeItem('audioBlock');
+        $('#opt-audio').innerHTML = '<option value="none">Sem áudio</option><option value="all-except">Todo o som</option><option value="app:1">Só: Jogo</option>';
+        $('#share-modal').classList.remove('hidden');
+        const seen = [];
+        for (const v of ['none', 'app:1', 'all-except']) { $('#opt-audio').value = v; updateAudioNote(); seen.push(shown(btn)); }
+        check('bloquear sons: o botão só aparece com "Todo o som do PC"', seen.join() === 'false,false,true', seen.join());
+        btn.click();
+        await until(() => row('jogo.exe'), 3000, 'lista de programas');
+        check('bloquear sons: lista os programas com som, o Discord por último e travado',
+          [...document.querySelectorAll('#block-list input')].map((i) => i.dataset.exe).join() === 'chrome.exe,jogo.exe,spotify.exe,discord.exe' &&
+          row('discord.exe').disabled && row('discord.exe').checked && !row('chrome.exe').checked);
+        row('chrome.exe').click(); row('spotify.exe').click();
+        check('bloquear sons: vai para o auxiliar na hora e fica guardado', sent.join(' | ') === 'chrome.exe | chrome.exe,spotify.exe' && B.exes().join() === 'chrome.exe,spotify.exe', sent.join(' | '));
+        check('bloquear sons: o botão conta e o aviso diz o que não vai', /\(2\)/.test(btn.textContent) && /\(2\)/.test($('#adj-block').textContent) &&
+          /Discord, Google Chrome e Spotify/.test($('#share-note').textContent), btn.textContent + ' | ' + $('#share-note').textContent);
+        apps = [app('discord.exe', 'Discord', { never: true }), app('jogo.exe', 'Jogo'), app('steam.exe', 'Steam', { opened: 'Google Chrome' })];
+        await until(() => row('steam.exe'), 6000, 'a lista se atualizar sozinha');
+        check('bloquear sons: programa bloqueado e fechado continua na lista, para poder liberar', !!row('spotify.exe') && row('spotify.exe').checked &&
+          /fechado/.test(row('spotify.exe').closest('label').textContent));
+        check('bloquear sons: explica quem saiu junto por ter aberto um bloqueado', /também não vai.*Google Chrome/.test(row('steam.exe').closest('label').textContent) && !row('steam.exe').checked);
+        row('spotify.exe').click();
+        check('bloquear sons: desligar a chave libera o programa', sent[sent.length - 1] === 'chrome.exe' && B.exes().join() === 'chrome.exe', sent[sent.length - 1]);
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        check('bloquear sons: Esc fecha só esta janela', !B.isOpen() && shown($('#share-modal')));
+        $('#share-modal').classList.add('hidden');
+        // com a transmissão no ar: começar (ou recomeçar) com o som do PC já leva a lista junto do pedido
+        await startShare({ keep: true, audio: 'all-except' });
+        const a = started[0] || [];
+        check('bloquear sons: a transmissão já começa sem os bloqueados', started.length === 1 && a[0] === 'all-except' && (a[3] || []).join() === 'chrome.exe', JSON.stringify(started));
+        localStorage.setItem('audioBlock', '{"estragado"');
+        check('bloquear sons: lista guardada estragada não derruba nada', B.exes().length === 0 && B.summary() === 'Discord');
+      } finally {
+        B.close();
+        localStorage.removeItem('audioBlock'); B.init();
+        H.audioSources = real.src; H.audioBlock = real.block; window.HelperAudio.start = real.start;
+        $('#share-modal').classList.add('hidden');
+        $('#opt-audio').innerHTML = keepHtml; $('#opt-audio').value = keepVal; $('#share-note').textContent = keepNote;
+        if (state.share && state.share.settings.audio !== 'none') await startShare({ keep: true, audio: 'none' });
+        selectedSource = keepSrc;
+        clearToasts();
       }
     }
 

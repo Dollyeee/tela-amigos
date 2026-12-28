@@ -35,6 +35,15 @@ LOG.forEach((e, i) => {
   for (const s of [e && e.title, e && e.text, ...((e && Array.isArray(e.items) && e.items) || [])]) {
     if (typeof s === 'string' && (s.split('**').length - 1) % 2) bad.push(`${where}: negrito aberto e não fechado em "${s.slice(0, 40)}..."`);
   }
+  // pedido do dono do app (2026-12-28): passo a passo com prints de como acessar o que mudou (how: [] = nada a acessar)
+  if (e && cmp(e.v, '1.0.80') >= 0 && !Array.isArray(e.how)) bad.push(`${where}: falta o passo a passo com prints ("how"; [] se a versão só tem consertos)`);
+  for (const h of (e && Array.isArray(e.how) && e.how) || []) {
+    if (!h.title || !Array.isArray(h.steps) || !h.steps.length) { bad.push(`${where}: passo a passo sem título ou sem passos`); continue; }
+    for (const s of h.steps) {
+      if (!s.text || (s.text.split('**').length - 1) % 2) bad.push(`${where}: passo sem texto ou com negrito não fechado em "${h.title}"`);
+      if (!s.img || !fs.existsSync(path.join(root, 'src', 'renderer', 'news', `${s.img}.jpg`))) bad.push(`${where}: falta o print news/${s.img}.jpg (node scripts/news-prints.js ${e.v})`);
+    }
+  }
   if (i > 0 && cmp(LOG[i - 1].v, e.v) <= 0) bad.push(`${where}: fora de ordem (a mais nova vem primeiro, sem repetir)`);
   // pedido do dono do app (2026-11-13): toda entrada termina com "toddy bucha"
   if (!e || !Array.isArray(e.items) || e.items[e.items.length - 1] !== 'toddy bucha') bad.push(`${where}: o último item tem de ser 'toddy bucha'`);

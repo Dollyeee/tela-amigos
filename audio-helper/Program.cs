@@ -5,6 +5,8 @@
 //             {"id":1,"cmd":"list","selfPid":123}
 //             {"id":2,"cmd":"start","mode":"all-except","selfPid":123}   (tudo exceto Discord e o próprio app)
 //             {"id":3,"cmd":"start","mode":"app","pid":456,"selfPid":123} (só um app e seus filhos)
+//             (o "all-except" aceita "block":["chrome.exe",...]: programas que a pessoa não quer no som; "audio-block" troca a
+//              lista com a transmissão no ar e "audio-sources" diz o que pode ser bloqueado)
 //             {"id":4,"cmd":"stop"}
 //             {"id":5,"cmd":"video-start", ...} / video-stop / video-key / video-bitrate
 //             video-light-start {maxWidth,maxHeight,fps,kbps}: liga a versão leve da transmissão em andamento (só quando
@@ -208,6 +210,7 @@ static class Program
                 Console.Out.WriteLine(JsonSerializer.Serialize(new
                 {
                     allExcept = N(AudioApps.CaptureRoots(amap, asp)),
+                    sources = AudioApps.Sources(asp),
                     list = N(AudioApps.SessionRoots(amap, asp)),
                     voiceApps = N(amap.Keys.Where(p => ProcTree.IsVoiceApp(p, amap))),
                 }));
@@ -268,6 +271,7 @@ static class Program
                             throw new Exception(AudioApps.IsVoiceApp(pid)
                                 ? "esse é o programa do seu microfone: capturar ele mandaria a sua voz para a transmissão"
                                 : "esse programa abre o Discord, o programa do microfone ou este app: escolha \"Todo o som do PC, exceto Discord\"");
+                        if (root.TryGetProperty("block", out var bl)) AudioBlock.Set(bl);
                         string? devId = mode == "device" && root.TryGetProperty("device", out var dv) ? dv.GetString() : null;
                         if (mode == "device" && string.IsNullOrEmpty(devId)) throw new Exception("saída de som não informada");
                         mixer = devId != null
@@ -501,6 +505,14 @@ static class Program
                         if (id != null) SendJson(new { id, type = "audio-gain" });
                         break;
                     }
+                    case "audio-block":
+                        AudioBlock.Set(root.GetProperty("exes"));
+                        mixer?.Rescan(); // vale na hora, sem esperar a próxima olhada (2 s)
+                        if (id != null) SendJson(new { id, type = "audio-block" });
+                        break;
+                    case "audio-sources":
+                        SendJson(new { id, type = "audio-sources", sources = AudioApps.Sources(selfPid) });
+                        break;
                     case "mixer-apps":
                         SendJson(new { id, type = "mixer-apps", apps = mixer?.Apps() ?? new List<object>() });
                         break;
@@ -539,6 +551,22 @@ static class AudioGains
 {
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, float> ByExe = new(StringComparer.OrdinalIgnoreCase);
     public static float For(string exe) => exe.Length > 0 && ByExe.TryGetValue(exe, out var g) ? g : 1f;
+}
+
+/// Programas que a pessoa bloqueou no "Todo o som do PC" (nome do .exe): não são capturados. Diferente do volume 0 do
+/// mixer, que só abaixa o que já foi capturado: aqui o som do programa nem chega ao app.
+static class AudioBlock
+{
+    static volatile HashSet<string> exes = new(StringComparer.OrdinalIgnoreCase);
+    public static HashSet<string> Exes => exes;
+    public static void Set(JsonElement list)
+    {
+        var s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (list.ValueKind == JsonValueKind.Array)
+            foreach (var e in list.EnumerateArray())
+                if (e.ValueKind == JsonValueKind.String && e.GetString() is { Length: > 0 } x) s.Add(x);
+        exes = s; // troca de uma vez: a olhada em andamento usa a lista antiga ou a nova, nunca uma pela metade
+    }
 }
 
 static class ProcTree
@@ -608,6 +636,21 @@ static class ProcTree
     public static bool IsVoiceApp(int pid, Dictionary<int, Info> map) =>
         Ancestry(pid, map).Any(p => map.TryGetValue(p, out var i) && VoiceApps.Contains(i.Exe));
 
+    /// O programa dono do som, para mostrar e bloquear pelo nome certo. Os feitos com WebView2 (WhatsApp, Teams...) tocam
+    /// por um msedgewebview2.exe filho deles: bloquear "msedgewebview2.exe" calaria todos de uma vez.
+    public static int Owner(int pid, Dictionary<int, Info> map)
+    {
+        int r = Root(pid, map);
+        return map.TryGetValue(r, out var i) && i.Exe == "msedgewebview2.exe" && i.Parent != 0 && map.ContainsKey(i.Parent)
+            ? Root(i.Parent, map) : r;
+    }
+
+    /// Bloqueado pela pessoa: o próprio programa (e os processos iguais dele), não tudo o que ele abriu. Bloquear a Steam
+    /// não pode calar o jogo aberto por ela. (O Discord e o programa de microfone são pela árvore inteira.)
+    public static bool IsChosen(int pid, HashSet<string> exes, Dictionary<int, Info> map) =>
+        exes.Count > 0 && map.TryGetValue(pid, out var i)
+        && (exes.Contains(i.Exe) || (map.TryGetValue(Owner(pid, map), out var o) && exes.Contains(o.Exe)));
+
     public static bool IsSelf(int pid, int selfPid, Dictionary<int, Info> map) =>
         selfPid != 0 && Ancestry(pid, map).Contains(selfPid);
 }
@@ -675,16 +718,48 @@ static class AudioApps
     /// Árvores que podem ser capturadas no modo "tudo exceto Discord":
     /// nunca uma árvore que contenha o Discord, um programa de microfone ou este app (ex.: explorer.exe com sessão de
     /// áudio tem quase tudo como filho). Depois remove as que estão dentro de outra já capturada.
+    /// Os bloqueados pela pessoa (AudioBlock) também: a captura leva a árvore inteira, então quem ABRIU um bloqueado sai
+    /// junto, e os outros filhos dele passam a ser capturados cada um por si.
     public static HashSet<int> CaptureRoots(Dictionary<int, ProcTree.Info> map, int selfPid) =>
-        CaptureRootsFrom(SessionPids(map), map, selfPid);
+        CaptureRootsFrom(SessionPids(map), map, selfPid, AudioBlock.Exes);
 
-    static HashSet<int> CaptureRootsFrom(IEnumerable<int> sessionPids, Dictionary<int, ProcTree.Info> map, int selfPid)
+    static HashSet<int> CaptureRootsFrom(IEnumerable<int> sessionPids, Dictionary<int, ProcTree.Info> map, int selfPid, HashSet<string> chosen)
     {
         var roots = sessionPids.Where(map.ContainsKey).Select(p => ProcTree.Root(p, map)).ToHashSet();
         // processos proibidos (e todos os filhos deles)
-        var forbidden = map.Keys.Where(p => Blocked(p, selfPid, map)).ToList();
-        var safe = roots.Where(r => !Blocked(r, selfPid, map) && !forbidden.Any(f => ProcTree.Ancestry(f, map).Contains(r))).ToHashSet();
+        var forbidden = map.Keys.Where(p => Blocked(p, selfPid, map) || ProcTree.IsChosen(p, chosen, map)).ToHashSet();
+        var safe = roots.Where(r => !forbidden.Contains(r) && !forbidden.Any(f => ProcTree.Ancestry(f, map).Contains(r))).ToHashSet();
         return safe.Where(r => !ProcTree.Ancestry(r, map).Skip(1).Any(safe.Contains)).ToHashSet();
+    }
+
+    /// O que a pessoa pode bloquear: cada programa com som aberto (exe = a chave guardada). never = já fica sempre de fora
+    /// (Discord, programa de microfone); opened = não vai porque foi ele que abriu este bloqueado. Ao contrário da lista
+    /// "Só: ...", mostra também quem foi aberto por outro (o jogo dentro da Steam).
+    public static List<object> Sources(int selfPid)
+    {
+        var map = ProcTree.Snapshot();
+        return SourcesFrom(SessionPids(map), map, selfPid, AudioBlock.Exes)
+            .Select(s => (s.exe, name: FriendlyName(s.pid, map), s.never, opened: s.opened == 0 ? "" : FriendlyName(s.opened, map)))
+            .OrderBy(s => s.name, StringComparer.OrdinalIgnoreCase)
+            .Select(s => (object)new { s.exe, s.name, s.never, s.opened }).ToList();
+    }
+
+    static List<(string exe, int pid, bool never, int opened)> SourcesFrom(IEnumerable<int> sessionPids, Dictionary<int, ProcTree.Info> map, int selfPid, HashSet<string> chosen)
+    {
+        var res = new List<(string exe, int pid, bool never, int opened)>();
+        var always = map.Keys.Where(p => Blocked(p, selfPid, map)).ToList();
+        var picked = map.Keys.Where(p => ProcTree.IsChosen(p, chosen, map)).ToHashSet();
+        foreach (var r in sessionPids.Where(map.ContainsKey).Select(p => ProcTree.Root(p, map)).Distinct())
+        {
+            if (ProcTree.IsSelf(r, selfPid, map)) continue;
+            bool never = ProcTree.IsDiscord(r, map) || ProcTree.IsVoiceApp(r, map);
+            // (o explorer.exe, pai de quase tudo, nunca é capturado: não há o que bloquear)
+            if (!never && always.Any(f => ProcTree.Ancestry(f, map).Contains(r))) continue;
+            int owner = ProcTree.Owner(r, map);
+            int opened = never || picked.Contains(r) ? 0 : picked.FirstOrDefault(c => ProcTree.Ancestry(c, map).Contains(r));
+            res.Add((map[owner].Exe, owner, never, opened == 0 ? 0 : ProcTree.Owner(opened, map)));
+        }
+        return res.GroupBy(s => s.exe).Select(g => g.First()).ToList();
     }
 
     /// Teste (AudioHelper.exe --selftest-audio-roots): árvores de mentira, sem som nenhum; imprime JSON.
@@ -698,15 +773,31 @@ static class AudioApps
             [20] = new(4, "jogo.exe"), [30] = new(1, "discord.exe"), [31] = new(30, "discord.exe"),
             [40] = new(1, "spotify.exe"), [50] = new(1, "tela amigos.exe"), [51] = new(50, "audiohelper.exe"),
         };
-        string Names(IEnumerable<int> pids) => string.Join(",", pids.OrderBy(p => p).Select(p => map[p].Exe + ":" + p));
+        // e o que a pessoa bloqueia: 60 Steam com dois jogos (61, 62), 70 WhatsApp que toca pelo WebView2 (71, 72) e
+        // 80 outro programa com WebView2 (81)
+        var map2 = new Dictionary<int, ProcTree.Info>(map)
+        {
+            [60] = new(4, "steam.exe"), [61] = new(60, "jogo1.exe"), [62] = new(60, "jogo2.exe"),
+            [70] = new(4, "whatsapp.root.exe"), [71] = new(70, "msedgewebview2.exe"), [72] = new(71, "msedgewebview2.exe"),
+            [80] = new(4, "outro.exe"), [81] = new(80, "msedgewebview2.exe"),
+        };
+        var sessions2 = new[] { 4, 11, 31, 40, 51, 60, 61, 62, 72, 81 };
+        string Block(params string[] exes) => Names(CaptureRootsFrom(sessions2, map2, 50, new(exes, StringComparer.OrdinalIgnoreCase)));
+        string List2(params string[] exes) => string.Join(",", SourcesFrom(sessions2, map2, 50, new(exes, StringComparer.OrdinalIgnoreCase))
+            .Select(s => s.exe + (s.never ? "!" : "") + (s.opened != 0 ? ">" + map2[s.opened].Exe : "")));
+        string Names(IEnumerable<int> pids) => string.Join(",", pids.OrderBy(p => p).Select(p => map2[p].Exe + ":" + p));
+        var none = new HashSet<string>();
         var sessions = new[] { 4, 11, 20, 31, 40, 51 }; // o AMP toca no CABLE Input (sessão no app, pid 11)
         return System.Text.Json.JsonSerializer.Serialize(new
         {
-            capture = Names(CaptureRootsFrom(sessions, map, 50)),
+            capture = Names(CaptureRootsFrom(sessions, map, 50, none)),
             list = Names(SessionRootsFrom(sessions, map, 50)),
             // o AMP fora do explorer (aberto pelo atalho de outro programa): também fora
-            captureAmpAlone = Names(CaptureRootsFrom(new[] { 11, 40 }, new Dictionary<int, ProcTree.Info>(map) { [10] = new(1, "amplificadormic.exe") }, 50)),
+            captureAmpAlone = Names(CaptureRootsFrom(new[] { 11, 40 }, new Dictionary<int, ProcTree.Info>(map) { [10] = new(1, "amplificadormic.exe") }, 50, none)),
             voice = new[] { 10, 11, 4, 20 }.Select(p => ProcTree.IsVoiceApp(p, map)),
+            blockNone = Block(), blockSpotify = Block("Spotify.exe"), blockSteam = Block("steam.exe"),
+            blockGame = Block("jogo1.exe"), blockWhats = Block("whatsapp.root.exe"),
+            sources = List2(), sourcesGame = List2("jogo1.exe"),
         });
     }
 
@@ -915,6 +1006,7 @@ sealed class Mixer : IDisposable
     volatile bool running = true;
     Thread? mixThread;
     Timer? scanTimer;
+    readonly object scanLock = new(); // uma olhada por vez (a do relógio e a pedida pelo Rescan)
 
     readonly ProcessLoopbackMode captureMode;
     readonly byte packetType;
@@ -943,7 +1035,11 @@ sealed class Mixer : IDisposable
         mixThread.Start();
     }
 
-    void Scan()
+    /// a lista de bloqueados mudou: olha de novo já
+    public void Rescan() { try { scanTimer?.Change(0, 2000); } catch (ObjectDisposedException) { } }
+
+    void Scan() { lock (scanLock) ScanNow(); }
+    void ScanNow()
     {
         if (!running) return;
         try

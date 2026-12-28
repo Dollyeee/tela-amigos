@@ -35,6 +35,9 @@ O link colado no campo de entrar do app também funciona (o app tira o código d
 ## Recursos
 - **Captura nativa 60 fps** (H.264 na placa de vídeo) que se adapta à rede;
   "Nativa direta" para rede perfeita; "Chromium" para compatibilidade.
+  Com o PC no limite (jogo pesado) por ~4 s, a adaptativa passa sozinha para a direta, que pesa menos. Opções → *Nativa direta
+  se o PC apertar* desliga isso (v1.0.80; fica o modo leve), e quem volta em Ajustes não é trocado de novo na mesma transmissão.
+  O registro diz o que acusou o limite: codificação de um amigo ou quadros descartados/atrasados no auxiliar.
   No Windows 11 captura com Windows Graphics Capture; no Windows 10 com DXGI Desktop Duplication,
   porque lá o WGC desenha uma **borda amarela** ao redor da tela transmitida que não dá para tirar
   (`TELA_CAPTURE=wgc` ou `=dxgi` força um dos dois).
@@ -120,6 +123,10 @@ O link colado no campo de entrar do app também funciona (o app tira o código d
 - **Testar conexão**: mede ping e velocidade com cada amigo pelo Radmin e sugere a qualidade (botão "Usar sugestão").
 - **Escolher área**: no "Compartilhar", depois de escolher uma tela, transmita só um pedaço dela (mapa do jogo,
   metade de um ultrawide...). Só na captura nativa.
+- **Bloquear sons** (v1.0.80): com *Todo o som do PC*, o botão ao lado de *Compartilhar* (e em Ajustes, no ar) lista os programas com som; os
+  marcados deixam de ser capturados na hora e ficam guardados pelo nome do .exe. Bloquear um programa não cala o que ele abriu (Steam e
+  o jogo). Ao contrário, a captura do Windows leva a árvore inteira: quem abriu um bloqueado sai junto, e a janela avisa. Programas com
+  WebView2 (WhatsApp, Teams) aparecem pelo nome deles. Não vale para *Só: ...*, *Saída: ...* nem para os clipes (som do PC inteiro).
 - **Mixer**: em Ajustes, durante a transmissão, o volume de cada app no som que os amigos ouvem (fica salvo).
 - **Assistir junto**: botão ⏯ na tela de um amigo pede play/pausa no vídeo dele (ele precisa ligar
   "Amigos controlam play/pausa" nas Opções). "Todo mundo pronto?" faz cada um confirmar e conta 3, 2, 1;
@@ -237,6 +244,9 @@ Testes (todos sem som; duas cópias escondidas do app na porta 47911, um de cada
   vez depois de atualizar (o resto dela, com a janela de verdade, está no `lifecycle-test.js`);
 - `node scripts/lifecycle-test.js` – parar/sair no meio do início, área da tela, reinícios automáticos, troca
   de codec, clipes seguindo a tela (captura falsa: não usa a placa de vídeo);
+- `node scripts/news-prints.js <versão>` – os prints do passo a passo das Novidades (campo `how` do changelog.js), com as cenas de
+  `scripts/news-prints/<versão>.js`: sala e programas de mentira, tema Clássico, o lugar de clicar marcado;
+- `node scripts/audio-roots-test.js` – quem entra e quem fica fora do som transmitido, com programas de mentira (menos de 1 s);
 - `node scripts/card-test.js` – a aba "Placa de captura" de ponta a ponta com a placa e a entrada de som de mentira do
   Chromium (`TELA_TEST_FAKECAM`, nenhum aparelho de verdade é aberto, cópias mudas): lista, som da entrada, o amigo
   recebendo imagem e som, reinício em 1080p e parar soltando a placa;

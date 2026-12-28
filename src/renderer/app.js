@@ -161,6 +161,7 @@ async function buildRendererDiag() {
     if (l.type === 'error') lines.push(`helper NÃO respondeu à lista de programas (${l.message})`);
     else {
       lines.push(`helper respondeu em ${ms} ms · opção de som="${state.settings.audio}" · enviando som=${!!(state.share && state.share.audio)}${state.share && state.share.audioIn ? ' (entrada de som, sem o auxiliar)' : ''}`);
+      lines.push(`bloqueados pela pessoa: ${window.SoundBlock.exes().join(', ') || 'nenhum'}`);
       lines.push(`programas com som aberto: ${(l.apps || []).map((a) => `${a.name} [${a.exe} pid ${a.pid}${a.discord ? ' DISCORD' : ''}]`).join(' · ') || 'nenhum'}`);
       lines.push(`saídas de som: ${(l.devices || []).map((d) => `${d.name}${d.isDefault ? ' (padrão)' : ''}${d.self ? ' [o app toca aqui]' : ''}`).join(' · ') || '?'}`);
     }
@@ -2702,6 +2703,7 @@ async function loadAudioOptions() {
   add('all-except', 'Todo o som do PC, exceto Discord');
   // já deixa o valor certo (a lista de apps demora; compartilhar antes não pode virar "sem áudio")
   sel.value = state.settings.audio === 'none' ? 'none' : 'all-except';
+  updateAudioNote();
   const res = await window.Helper.list().catch(() => ({}));
   state.audioDevices = [];
   if (res.type === 'list') {
@@ -2724,6 +2726,7 @@ async function loadAudioOptions() {
 
 // aviso embaixo das opções: capturar uma saída onde o próprio app toca = amigos ouvem eco
 function updateAudioNote() {
+  $('#btn-block').classList.toggle('hidden', state.pickSecond || $('#opt-audio').value !== 'all-except');
   if (state.pickSecond) return;
   const v = $('#opt-audio').value;
   const dev = v.startsWith('dev:') ? (state.audioDevices || []).find((d) => `dev:${d.id}` === v) : null;
@@ -2747,8 +2750,10 @@ function updateAudioNote() {
       'No Sonar/Voicemeeter, mande o Tela Amigos para outro canal (ex.: Chat ou Media) e deixe só o jogo nessa saída.';
   } else if (dev) {
     note.textContent = `Vai todo o som que toca em "${dev.name}" (ex.: o canal de jogo do Sonar/Voicemeeter).`;
+  } else if (v === 'all-except' && window.SoundBlock.list().length) {
+    note.textContent = `Não vai: ${window.SoundBlock.summary()}.`;
   } else {
-    note.textContent = 'O som deste app (telas dos amigos) nunca é enviado de volta.';
+    note.textContent = 'O som deste app nunca é enviado de volta.';
   }
 }
 
@@ -3004,7 +3009,7 @@ async function startShareInner(overrides) {
           ? ['app', Number(settings.audio.slice(4)), undefined]
           : settings.audio.startsWith('dev:') ? ['device', 0, settings.audio.slice(4)]
           : ['all-except', 0, undefined];
-        audio = await window.HelperAudio.start(mode, pid, device);
+        audio = await window.HelperAudio.start(mode, pid, device, window.SoundBlock.exes());
         sendStoredGains(); // volumes do mixer guardados
       }
     } catch (e) {
@@ -3037,7 +3042,7 @@ async function startShareInner(overrides) {
     capture: nativeInfo ? nativeInfo.capture || '' : '', // método da captura: wgc / dxgi (muda ao refazer)
     minQp: nativeInfo ? nativeInfo.minQp || 0 : 0, // piso de qualidade aceito pelo encoder (0 = sem)
     codec: nativeInfo && direct ? nativeInfo.codec : null, // 'hevc' / 'h264' na "Nativa direta"
-    autoDirect: !!settings.autoDirect, // trocada sozinha para direta (não troca de novo)
+    autoDirect: !!settings.autoDirect, // já trocou sozinha para a direta (não troca de novo, nem se a pessoa voltar nos Ajustes)
     sfuAuto: (old && old.sfuAuto) || null, // indo pelo servidor de vídeo porque precisou (reinício continua nele)
     sfuShortN: (old && old.sfuShortN) || 0, multiTightAt: (old && old.multiTightAt) || 0, // (e o que o vigia já viu)
     smartH: settings.smartH || 0,        // resolução reduzida pela rede (0 = cheia)
@@ -3634,6 +3639,7 @@ async function refreshMixer() {
   const sharingAudio = !!(state.share && state.share.audio && !state.share.audioIn);
   box.classList.toggle('hidden', !sharingAudio);
   if (!sharingAudio) return;
+  $('#adj-block').classList.toggle('hidden', state.share.settings.audio !== 'all-except'); // só faz sentido no som do PC todo
   let apps = [];
   try { apps = (await window.Helper.mixerApps()).apps || []; } catch {}
   // não refaz os controles enquanto a pessoa arrasta um deles
@@ -3698,21 +3704,25 @@ async function applyAdjust() {
     res: $('#adj-res').value, fps: Number($('#adj-fps').value), mode: $('#adj-mode').value,
     engine: $('#adj-engine').value, bitrate: Number($('#adj-bitrate').value),
   };
+  // A "Nativa direta" que está no ar foi troca automática (PC no limite), não escolha da pessoa: mexer em outra coisa
+  // nos Ajustes não a guarda como preferência (antes guardava, e a próxima transmissão já começava na direta).
+  const autoNow = sh.autoDirect && sh.direct && adj.engine === 'native-direct';
   // ficam valendo também para a próxima transmissão (e aparecem assim no modal de compartilhar)
-  Object.assign(state.settings, adj);
+  Object.assign(state.settings, adj, autoNow ? { engine: state.settings.engine || 'native' } : null);
   saveSettings();
   $('#opt-res').value = adj.res;
   $('#opt-fps').value = String(adj.fps);
   $('#opt-mode').value = adj.mode;
-  $('#opt-engine').value = adj.engine;
+  $('#opt-engine').value = state.settings.engine;
   $('#opt-bitrate').value = adj.bitrate;
   $('#adjust-panel').classList.add('hidden');
   selectedSource = sh.source;
   // O resto (som, codec) continua como está no ar. Antes o som era relido do campo do modal de
   // compartilhar, e se o programa escolhido não estivesse mais naquela lista o campo ficava vazio:
   // "só o jogo" virava "todo o som do PC" sem aviso. O que foi decidido sozinho durante a transmissão
-  // (codec rebaixado, resolução reduzida pela rede, troca para a direta) é reavaliado do zero.
-  await startShare({ keep: true, ...adj, smartH: 0, autoDirect: false, noAv1: false, forceH264: false });
+  // (codec rebaixado, resolução reduzida pela rede) é reavaliado do zero. A troca para a direta não: quem voltou para a
+  // adaptativa depois dela quis isso, e o app trocava de novo em segundos.
+  await startShare({ keep: true, ...adj, smartH: 0, autoDirect: sh.autoDirect, noAv1: false, forceH264: false });
 }
 
 // ------------------------------------------------------------------ chat, reações e laser
@@ -4409,6 +4419,7 @@ async function healthLoop() {
 async function healthSender(sh) {
   {
     let cpu = false;
+    const cpuWhy = []; // o que acusou "PC no limite" (vai para o registro)
     let sendMime = '';
     let outFps = 0; // quadros por segundo que estou mandando (quem recebe distingue tela parada de travada)
     // as saídas de vídeo desta medida: quem codifica cada uma (placa ou processador) e o tamanho que ela DEVERIA ter (o da
@@ -4440,7 +4451,10 @@ async function healthSender(sh) {
         rep.forEach((r) => {
           look(rep, r, peer.vT.sender);
           if (r.type === 'outbound-rtp' && r.kind === 'video') outFps = Math.max(outFps, r.framesPerSecond || 0);
-          if (r.type === 'outbound-rtp' && r.qualityLimitationReason === 'cpu') cpu = true;
+          if (r.type === 'outbound-rtp' && r.qualityLimitationReason === 'cpu') {
+            cpu = true;
+            cpuWhy.push(`codificar para ${peer.name}: ${r.frameWidth || 0}x${r.frameHeight || 0} a ${Math.round(r.framesPerSecond || 0)} fps`);
+          }
           if (r.type === 'outbound-rtp' && r.codecId && rep.get(r.codecId)) {
             const m = rep.get(r.codecId).mimeType || '';
             if (/h265|av1/i.test(m) || !sendMime) sendMime = m;
@@ -4461,7 +4475,10 @@ async function healthSender(sh) {
     // encoder do helper não dá conta: quadros descartados, ou boa parte deles saindo atrasada (o
     // helper agora espera o encoder liberar em vez de descartar)
     const nsFps = (sh.settings && Number(sh.settings.fps)) || 60;
-    if (ns && sh.native && (ns.dropped > 6 || (ns.late || 0) > nsFps * 0.4)) cpu = true;
+    if (ns && sh.native && (ns.dropped > 6 || (ns.late || 0) > nsFps * 0.4)) {
+      cpu = true;
+      cpuWhy.push(`auxiliar em 1 s: ${ns.dropped} quadros descartados, ${ns.late || 0} atrasados`);
+    }
     const now = Date.now();
     if (cpu) { cpuStrikes++; cpuSeenAt = now; } else cpuStrikes = 0;
     if (cpuStrikes >= 2 && sh.native && !sh.direct && !sh.autoDirect && localStorage.getItem('autoDirect') !== '0') {
@@ -4469,9 +4486,10 @@ async function healthSender(sh) {
       // pesado disputando a placa, cada quadro chegava a levar 200+ ms. A "Nativa direta" manda o
       // vídeo que o helper já codifica (prioridade alta na placa) para todos: bem mais leve.
       cpuStrikes = 0;
-      switchToDirect();
+      switchToDirect(cpuWhy.join('; '));
     } else if (!state.lightMode && cpuStrikes >= 2) {
       state.lightMode = true;
+      console.warn(`PC no limite (${cpuWhy.join('; ')}): ${sh.direct ? 'só o aviso' : 'modo leve ligado'}`);
       // (na "Nativa direta" não há o que reduzir por amigo: a placa manda os quadros que consegue)
       toast(sh.direct
         ? 'Seu PC está no limite (jogo pesado): a transmissão sai com os quadros que a placa consegue. Limitar o FPS do jogo um pouco abaixo da taxa do monitor costuma resolver.'
@@ -4852,14 +4870,14 @@ async function restartDirectCodec(who, from = 'hevc', why = '') {
 }
 
 let switchingDirect = false;
-async function switchToDirect() {
+async function switchToDirect(why = '') {
   // (com outro início em andamento o startShare ignoraria o pedido, e o aviso dizia que trocou sem
   //  trocar; se o PC continuar no limite, o healthLoop pede de novo em alguns segundos)
   if (switchingDirect || shareBusy || !state.share) return;
   switchingDirect = true;
   try {
-    toast('Seu PC está ocupado (jogo pesado): troquei para "Nativa direta", que pesa bem menos. Dá para voltar em Ajustes.');
-    console.warn('PC no limite na captura adaptativa: trocando para nativa direta');
+    toast('Seu PC está ocupado (jogo pesado): troquei para "Nativa direta", que pesa bem menos. Dá para voltar em Ajustes, ou desligar essa troca em Opções.');
+    console.warn(`PC no limite na captura adaptativa: trocando para nativa direta (${why || 'sem detalhe'})`);
     selectedSource = state.share.source;
     await startShare({ keep: true, engine: 'native-direct', autoDirect: true, smartH: 0 });
   } finally { switchingDirect = false; }
@@ -6289,7 +6307,7 @@ function paintShareSum() {
     row('fonte', src ? src.name : 'escolha ao lado'),
     row('sai em', `${size} · ${$('#opt-fps').value} fps`),
     row('codec', codec, codecNote),
-    row('som', $('#opt-audio').value === 'all-except' ? 'PC inteiro, sem Discord' : optText('#opt-audio') || 'sem áudio'),
+    row('som', $('#opt-audio').value === 'all-except' ? `PC inteiro, sem Discord${window.SoundBlock.list().length ? ` e mais ${window.SoundBlock.list().length}` : ''}` : optText('#opt-audio') || 'sem áudio'),
     row('área', !src ? '--' : src.type === 'device' ? 'imagem da placa' : src.type !== 'screen' ? 'só a janela' : src.crop ? `${Math.round(src.crop.w * 100)}% × ${Math.round(src.crop.h * 100)}% da tela` : 'tela inteira'),
   );
 }
@@ -6957,6 +6975,8 @@ function initRoomUi() {
   }).catch(() => {});
   $('#opt-gamehide').checked = localStorage.getItem('gamehide') !== '0';
   $('#opt-gamehide').onchange = () => { localStorage.setItem('gamehide', $('#opt-gamehide').checked ? '1' : '0'); render(); };
+  $('#opt-autodirect').checked = localStorage.getItem('autoDirect') !== '0';
+  $('#opt-autodirect').onchange = () => localStorage.setItem('autoDirect', $('#opt-autodirect').checked ? '1' : '0');
   $('#opt-status').checked = localStorage.getItem('status') !== '0';
   $('#stage').classList.toggle('nostatus', !$('#opt-status').checked);
   $('#opt-status').onchange = () => { localStorage.setItem('status', $('#opt-status').checked ? '1' : '0'); $('#stage').classList.toggle('nostatus', !$('#opt-status').checked); };
@@ -7005,6 +7025,8 @@ function initRoomUi() {
   $('#adj-bitrate').onchange = () => applyLiveBitrate(Number($('#adj-bitrate').value));
   $('#adj-apply').onclick = applyAdjust;
   $('#modal-close').onclick = () => $('#share-modal').classList.add('hidden');
+  // lista de sons bloqueados mudou: o aviso da janela de compartilhar e, no ar, o mixer de Ajustes acompanham
+  window.SoundBlock.init(() => { updateAudioNote(); paintShareSum(); setTimeout(refreshMixer, 400); });
   $('#share-modal').addEventListener('mousedown', (e) => { if (e.target.id === 'share-modal') $('#share-modal').classList.add('hidden'); });
   $('#btn-start-share').onclick = startFromModal;
   $('#opt-bitrate').oninput = () => setMbps($('#opt-bitrate-label'), $('#opt-bitrate').value);
@@ -7056,6 +7078,7 @@ function initRoomUi() {
       if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
       if (window.News.isOpen()) { window.News.close(); return; }
       if (window.ThemePicker.isOpen()) { window.ThemePicker.close(); return; }
+      if (window.SoundBlock.isOpen()) { window.SoundBlock.close(); return; }
       if (!$('#adjust-panel').classList.contains('hidden')) { $('#adjust-panel').classList.add('hidden'); return; }
       if ($('#room').classList.contains('opts-open')) { $('#room').classList.remove('opts-open'); return; }
       if (!$('#hist-modal').classList.contains('hidden')) { closeHistory(); return; }
@@ -7067,7 +7090,7 @@ function initRoomUi() {
       if ($('#share-modal').classList.contains('hidden') && state.layout === 'focus') { state.layout = 'grid'; render(); return; }
     }
     if (e.target.matches('input, select, textarea') || $('#room').classList.contains('hidden')) return;
-    if (window.News.isOpen() || window.ThemePicker.isOpen()) return; // com as novidades (ou os temas) na frente, as teclas da sala (G, F, S, P...) esperam
+    if (window.News.isOpen() || window.ThemePicker.isOpen() || window.SoundBlock.isOpen()) return; // com as novidades (ou os temas, os sons) na frente, as teclas da sala (G, F, S, P...) esperam
     if (e.ctrlKey && e.key === '0') { // Ctrl+0: tira o zoom de todas as telas
       for (const t of [meTile, ...[...state.peers.values()].map((p) => p.tile)]) if (t && t.resetZoom) t.resetZoom();
       e.preventDefault();

@@ -17,8 +17,16 @@ function notesFor(v) {
   if (e.text) out.push(e.text, '');
   // as Novidades com a galeria de temas falam "aqui embaixo": no GitHub vai a imagem da tela de temas
   if (e.themes) out.push('![A tela de escolher tema](https://raw.githubusercontent.com/Dollyeee/tela-amigos/main/docs/img/temas.png)', '');
-  for (const it of e.items || []) out.push(`- ${it}`);
-  if ((e.items || []).length) out.push('');
+  const items = e.items || [];
+  const how = e.how || [];
+  // o passo a passo com os prints vai antes do último item, como na tela do app
+  for (const it of how.length ? items.slice(0, -1) : items) out.push(`- ${it}`);
+  if (items.length) out.push('');
+  for (const h of how) {
+    out.push(`### ${h.title}`, '');
+    h.steps.forEach((s, i) => out.push(`${i + 1}. ${s.text}`, '', `   <img src="https://raw.githubusercontent.com/Dollyeee/tela-amigos/v${v}/src/renderer/news/${s.img}.jpg" width="480" alt="">`, ''));
+  }
+  if (how.length && items.length) out.push(`- ${items[items.length - 1]}`, '');
   out.push('---', install, '');
   return out.join('\n');
 }

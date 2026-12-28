@@ -47,7 +47,7 @@ window.HelperAudio = (() => {
   let ctx = null;
   let node = null;
 
-  async function start(mode, pid, device) {
+  async function start(mode, pid, device, block) {
     await stop();
     ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
@@ -64,7 +64,7 @@ window.HelperAudio = (() => {
       if (node) node.port.postMessage(ab, [ab]);
     });
 
-    const res = await window.Helper.audioStart(mode, pid, device);
+    const res = await window.Helper.audioStart(mode, pid, device, block);
     if (res.type === 'error') {
       await stop();
       throw new Error(res.message);
