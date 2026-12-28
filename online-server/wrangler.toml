@@ -13,6 +13,11 @@ class_name = "Room"
 tag = "v1"
 new_sqlite_classes = ["Room"]
 
+# Relatórios de erros e uso (src/relatos.js). O banco é criado sozinho no primeiro `wrangler deploy`.
+[[d1_databases]]
+binding = "DB"
+database_name = "tela-amigos-relatos"
+
 # TURN (opcional, para quem não conecta direto por causa de CGNAT):
 #   npx wrangler secret put TURN_KEY_ID
 #   npx wrangler secret put TURN_KEY_API_TOKEN

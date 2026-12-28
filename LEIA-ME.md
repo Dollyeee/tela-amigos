@@ -183,6 +183,13 @@ O link colado no campo de entrar do app também funciona (o app tira o código d
 - **Uso do PC** (v1.0.79): em Opções, liga um quadrinho na sala (`uso.js`) com processador, memória, placa e VRAM da
   transmissão (o helper), do app e do PC inteiro. Quem mede é o helper (`Usage.cs`, contadores do Windows), a cada 2 s e
   só com o quadrinho à vista; cada leitura leva uns 5 ms. A última leitura vai no diagnóstico.
+- **Enviar erros e uso** (v1.0.81): o app pergunta uma vez se pode mandar os erros e como ele é usado; depois a chave fica em Opções.
+  Sem o "sim", nada é juntado nem enviado, e desligar apaga o que ainda estava no PC. Vai, com o apelido: erros e avisos do registro
+  (iguais contam juntos), versão, peças do PC, jogo aberto, o que foi usado no app e o tempo, os quadros e as travadas das
+  transmissões. Nunca vai: imagem, som, chat, IP, código da sala, nomes de janelas e de pastas (`src/reports.js` limpa o texto
+  antes do envio). O apelido de um amigo só aparece se ele também aceitou. A página junta (`relatos.js`) e manda de 10 em 10
+  minutos; o que não foi porque o app fechou ou caiu vai na próxima vez. Quem recebe é a sala online (`online-server/src/relatos.js`),
+  num banco D1 separado das salas, e cada relatório some depois de 45 dias.
 - **Prévia só quando alguém a usa** (v1.0.79): na "Nativa direta", com a janela minimizada, o jogo aberto ou a sua tela
   escondida, o decodificador da prévia fecha (em AV1 devolve uns 40 MB; em H.264 quase nada). O replay, a gravação e a janelinha da sua própria tela mantêm a prévia
   ligada (antes, com o jogo aberto, eles ficavam sem imagem).
@@ -247,6 +254,7 @@ Testes (todos sem som; duas cópias escondidas do app na porta 47911, um de cada
 - `node scripts/news-prints.js <versão>` – os prints do passo a passo das Novidades (campo `how` do changelog.js), com as cenas de
   `scripts/news-prints/<versão>.js`: sala e programas de mentira, tema Clássico, o lugar de clicar marcado;
 - `node scripts/audio-roots-test.js` – quem entra e quem fica fora do som transmitido, com programas de mentira (menos de 1 s);
+- `node scripts/relatos-test.js` – envio de erros e uso: o que nunca pode sair no texto, o servidor e uma cópia escondida do app, sem vídeo (uns 10 s; roda no release);
 - `node scripts/card-test.js` – a aba "Placa de captura" de ponta a ponta com a placa e a entrada de som de mentira do
   Chromium (`TELA_TEST_FAKECAM`, nenhum aparelho de verdade é aberto, cópias mudas): lista, som da entrada, o amigo
   recebendo imagem e som, reinício em 1080p e parar soltando a placa;
@@ -289,6 +297,7 @@ Testes (todos sem som; duas cópias escondidas do app na porta 47911, um de cada
   `node_modules/electron/dist/electron.exe scripts/news-thumbs.js` quando um tema muda de cara.
 - `audio-helper/` – `VideoStreamer.cs` (captura + encoder), `HdrToneMapper.cs`, `Program.cs` (áudio por app)
 - `online-server/` – sala online (Cloudflare Worker + Durable Object; mesmo protocolo de `signaling.js`).
+  Os relatórios de erros e uso ficam num banco D1 que o `wrangler deploy` cria sozinho (`[[d1_databases]]` no `wrangler.toml`).
   Publicar: `cd online-server && npx wrangler login && npx wrangler deploy`; depois pôr a URL `wss://...`
   em `ONLINE_SERVER_DEFAULT` (`src/renderer/app.js`). TURN opcional: `npx wrangler secret put TURN_KEY_ID`
   e `TURN_KEY_API_TOKEN` (chave TURN do Cloudflare Realtime).

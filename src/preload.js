@@ -18,6 +18,11 @@ contextBridge.exposeInMainWorld('native', {
   saveShot: (buffer, name) => ipcRenderer.invoke('shot:save', buffer, name),
   appVersion: () => ipcRenderer.invoke('app:version'),
   testing: () => ipcRenderer.invoke('app:testing'),
+  reportErrors: () => ipcRenderer.invoke('report:errors'),           // erros e uso (relatos.js)
+  pcInfo: () => ipcRenderer.invoke('report:pc'),
+  keepReport: (cur) => ipcRenderer.send('report:keep', cur),
+  leftReport: () => ipcRenderer.invoke('report:left'),
+  sendReport: (server, report, opts) => ipcRenderer.invoke('report:send', server, report, opts),
   gpuStatus: () => ipcRenderer.invoke('gpu:status'),
   recovered: () => ipcRenderer.invoke('app:recovered'),
   installUpdate: () => ipcRenderer.invoke('update:install'),

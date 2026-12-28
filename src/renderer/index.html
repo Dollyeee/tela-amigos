@@ -187,6 +187,7 @@
           <label class="sound-toggle switch" title="Um quadrinho na sala com quanto a sua transmissão e o app estão usando de processador, memória e placa de vídeo. Arraste para onde quiser."><span>Uso do PC</span><input type="checkbox" id="opt-uso"></label>
           <label class="sound-toggle switch" title="O app abre junto com o Windows, só no ícone da bandeja (perto do relógio)"><span>Abrir com o Windows</span><input type="checkbox" id="opt-autostart"></label>
           <label class="sound-toggle switch" title="Ao abrir, entra sozinho na última sala (quem hospeda reabre a própria sala)"><span>Entrar sozinho na última sala</span><input type="checkbox" id="opt-autojoin"></label>
+          <label class="sound-toggle switch" title="Ajuda a consertar os problemas do app. Vai: erros e quedas, versão, peças do PC, jogo aberto, o que você usa no app e o tempo e a qualidade das transmissões, com o seu apelido. Nunca vai: imagem, som, chat, IP, código da sala, nomes de janelas e pastas."><span>Enviar erros e uso</span><input type="checkbox" id="opt-relatos"></label>
           <div class="sound-toggle opt-theme-row opt-tour-row" title="Os balõezinhos que mostram onde fica cada coisa na sala"><span>Tour do app</span><button id="btn-tour-room" class="link-btn" type="button">Ver de novo</button></div>
           <div class="opt-group">Telas dos amigos</div>
           <label class="sound-toggle switch" title="Mede o volume de cada tela e aumenta sozinho quem está baixo (até 4x), sem abaixar ninguém. Um limitador evita estourar."><span>Nivelar volume das telas</span><input type="checkbox" id="opt-leveler"></label>
@@ -380,6 +381,23 @@
     </div>
   </div>
 
+  <!-- ============ ENVIAR ERROS E USO (a pergunta, uma vez só: relatos.js) ============ -->
+  <div id="relatos-modal" class="modal hidden">
+    <div class="modal-card news-card block-card">
+      <header class="modal-head"><h2>Enviar erros e uso?</h2></header>
+      <div class="nettest-body news-body relatos-body">
+        <p>O app pode avisar sozinho quando algo dá errado no seu PC. Assim quem faz o Tela Amigos conserta mais rápido.</p>
+        <p><b>Vai, com o seu apelido:</b> erros e quedas, versão do app, peças do PC, jogo aberto, o que você usa no app e o tempo e a qualidade das transmissões.</p>
+        <p><b>Nunca vai:</b> imagem, som, chat, IP, código da sala, nomes de janelas e de pastas.</p>
+      </div>
+      <footer class="modal-foot">
+        <span class="muted">O app funciona igual sem isso. Dá para mudar em Opções.</span>
+        <button id="relatos-no">Não enviar</button>
+        <button id="relatos-yes" class="primary">Pode enviar</button>
+      </footer>
+    </div>
+  </div>
+
   <!-- ============ NOVIDADES (o que mudou em cada versão: news.js; os textos ficam em changelog.js) ============ -->
   <div id="news-modal" class="modal hidden">
     <div class="modal-card news-card">
@@ -450,6 +468,7 @@
   <script src="foto.js"></script>
   <script src="tour.js"></script>
   <script src="uso.js"></script>
+  <script src="relatos.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

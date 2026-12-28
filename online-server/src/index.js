@@ -2,6 +2,8 @@
 // Radmin (src/signaling.js), mas sem precisar de VPN. Só passam mensagens pequenas (ofertas WebRTC,
 // estados, chat); o vídeo vai direto entre os PCs (ou pelo TURN, se configurado).
 // Cada código de sala é um Durable Object: todos que entram com o mesmo código caem no mesmo.
+import { receberRelato } from './relatos.js';
+
 const MAX_MEMBERS = 12;
 const GRACE_MS = 20000;            // quem cai tem 20 s para voltar sem os outros perceberem
 const IDLE_MS = 30000;             // sem nenhuma mensagem (o app manda ping a cada 5 s): desconecta
@@ -20,9 +22,10 @@ const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
 });
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === '/') return json({ app: 'tela-amigos-online', ok: true });
+    if (url.pathname === '/relatos') return receberRelato(req, env, ctx); // erros e uso, de quem aceitou enviar
     const m = url.pathname.match(/^\/sala\/([A-Za-z0-9]{6})$/);
     if (!m) return json({ error: 'não encontrado' }, 404);
     const code = m[1].toUpperCase();

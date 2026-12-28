@@ -739,6 +739,10 @@ html:is([data-theme="classico"], :not([data-theme])) :is(.theme-only, .enh-seg, 
 /* "Bloquear sons" (bloqueio.js): janela pequena com uma chave por programa */
 #block-modal { z-index: 18; } /* abre também por cima do painel de Ajustes (15) */
 .block-card { width: min(560px, 94vw); }
+/* "Enviar erros e uso?" (relatos.js) */
+#relatos-modal { z-index: 18; }
+.relatos-body p { margin: 0; font-size: 14px; line-height: 1.5; }
+.relatos-body p + p { margin-top: 12px; }
 .block-help { margin: 0; font-size: 13px; line-height: 1.45; }
 .block-help + .block-help { margin-top: 4px; }
 .block-list { display: flex; flex-direction: column; margin: 12px 0; }

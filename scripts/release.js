@@ -34,7 +34,7 @@ run('npm run build:helper');
 if (!process.argv.includes('--skip-test')) {
   // (primeiro o controle de bitrate numa rede simulada: é rápido e não abre o app)
   // (por último a página "Assistir no celular": ela fala o mesmo protocolo do app e quebra junto se ele mudar)
-  try { run('node scripts/netctl-test.js'); run('node scripts/smoke-test.js'); run('node scripts/web-test.js'); } catch {
+  try { run('node scripts/netctl-test.js'); run('node scripts/relatos-test.js'); run('node scripts/smoke-test.js'); run('node scripts/web-test.js'); } catch {
     console.error('\nO teste automático falhou: versão NÃO publicada.');
     process.exit(1);
   }

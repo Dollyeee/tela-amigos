@@ -76,12 +76,20 @@ function loadSettings() {
 
 // ------------------------------------------------------------------ registro (vai no diagnóstico)
 const appLog = [];
+// um item do registro em texto. Os erros do WebRTC são DOMException, que o arquivo de registro recebia como
+// "[object DOMException]": 1 em cada 4 avisos ficava sem o motivo
+function logText(a) {
+  if (a instanceof DOMException) return `${a.name}: ${a.message}`;
+  return (a && a.stack) || (typeof a === 'object' ? safeJson(a) : String(a));
+}
 for (const level of ['log', 'warn', 'error']) {
   const orig = console[level].bind(console);
   console[level] = (...args) => {
-    appLog.push(`${new Date().toISOString()} [${level}] ${args.map((a) => (a && a.stack) || (typeof a === 'object' ? safeJson(a) : String(a))).join(' ')}`);
+    const text = args.map(logText).join(' ');
+    appLog.push(`${new Date().toISOString()} [${level}] ${text}`);
     if (appLog.length > 600) appLog.shift();
-    orig(...args);
+    if (level !== 'log') window.Relatos.log(level, text); // só junta para quem aceitou enviar (relatos.js)
+    orig(...args.map((a) => (a instanceof DOMException || (a && typeof a === 'object' && !(a instanceof Error)) ? logText(a) : a)));
   };
 }
 window.addEventListener('error', (e) => console.error('erro:', e.message, e.filename, e.lineno));
@@ -92,6 +100,41 @@ function safeJson(o) { try { return JSON.stringify(o); } catch { return String(o
 async function saveDiagnostics() {
   const file = await window.native.saveDiagnostics(await buildRendererDiag());
   toast(`Diagnóstico salvo na Área de Trabalho: ${file.split(/[\\/]/).pop()}. Mande esse arquivo.`);
+}
+
+// O momento, para o relatório de erros e uso (relatos.js): números e nomes de peças; nada de janela, sala ou conversa.
+// since: desde quando contar os pontos do gráfico de qualidade
+function reportNow(since) {
+  const s = state.share, ns = s && s.native ? state.nativeStats : null;
+  const room = !$('#room').classList.contains('hidden');
+  const vs = s && !s.width && s.video ? s.video.getSettings() : {};
+  const viu = [];
+  for (const p of state.peers.values()) {
+    const pontos = p.sharing ? (state.hist.get(p.name) || []).filter((x) => x.t > since) : [];
+    if (!pontos.length) continue;
+    viu.push({ quem: p.name, via: p.sfuIn ? 'servidor' : p.routePath || '?', alt: pontos[pontos.length - 1].h, pontos: pontos.filter((x) => !x.thumb) });
+  }
+  return {
+    sala: !room ? '' : isOnlineCode(state.hostIp) ? 'online' : 'radmin',
+    amigos: state.peers.size,
+    jogo: gameDrawing() ? state.gamingExe : '',
+    tela: s ? {
+      modo: s.source && s.source.type === 'device' ? 'placa de captura' : s.direct ? 'Nativa direta' : s.native ? 'Adaptativo' : 'Chromium',
+      via: s.sfu ? 'servidor' : 'direto', res: `${s.width || vs.width || 0}x${s.height || vs.height || 0}`, pede: Number(s.settings && s.settings.fps) || 60,
+      cod: String((s.direct ? s.codec : s.settings && s.settings.codec) || ''), enc: String((s.direct ? s.encoder : s.encSeen) || ''), placa: s.adapter || '',
+      cap: (ns && ns.capture) || s.capture || '', fps: ns ? ns.fps : s.outFps == null ? null : s.outFps, mbps: ns ? (ns.kbps || 0) / 1000 : 0, perdidos: ns ? ns.dropped || 0 : 0,
+    } : null,
+    viu,
+  };
+}
+// os apelidos (e quem aceitou enviar), os códigos de sala e os nomes de janela: servem para tirar do texto o que não pode ir
+function reportNames() {
+  const peers = [...state.peers.values()], s = state.share;
+  return {
+    friends: peers.map((p) => [p.name, !!p.reports]),
+    codes: [state.hostIp, ...recentRooms().map((r) => r.ip), ...favRooms().map((r) => r.ip)].filter(isOnlineCode),
+    titles: [s && s.sourceName, s && s.source && s.source.name, state.share2 && state.share2.sourceName, ...peers.flatMap((p) => [p.sourceName, p.share2Name])].filter(Boolean),
+  };
 }
 
 async function buildRendererDiag() {
@@ -1108,6 +1151,7 @@ function onRelay(from, data) {
         const was = peer.sharing;
         peer.sharing = data.sharing;
         peer.canRebuild = !!data.rb;
+        peer.reports = !!data.rel; // também envia erros e uso: o apelido pode aparecer no meu relatório
         peer.sfu2 = !!data.sfu2; // puxa H.265/AV1 pelo servidor de vídeo (conexão separada para receber)
         peer.hasAudio = data.audio;
         peer.audioWhy = String(data.audioWhy || '').slice(0, 200);
@@ -2098,6 +2142,7 @@ function sendState(to) {
     sfu: state.share && state.share.sfu ? state.share.sfu : null, // transmitindo pelo servidor de vídeo
     rb: 1, // sei refazer a conexão a pedido ("rebuild")
     sfu2: 1, // puxo H.265/AV1 pelo servidor de vídeo (conexão de receber separada da de publicar)
+    rel: window.Relatos.on() ? 1 : 0, // aceitei enviar erros e uso (só assim o meu apelido entra no relatório de um amigo)
   });
 }
 
@@ -3410,6 +3455,7 @@ async function adaptNativeBitrate() {
   if (share.videoLight && paths.length >= 2) {
     const calm = paths.some((p) => !p.stale && p.st.level === 'ok');
     for (const p of paths) {
+      if (!p.peer) continue; // o servidor de vídeo é um caminho sem amigo (dava erro aqui e o bitrate não se ajustava nesse segundo)
       const bad = !p.stale && (p.st.level === 'cong' || p.st.level === 'severe');
       p.peer.weakN = bad && calm ? (p.peer.weakN || 0) + 1 : 0;
       if (p.peer.weakN >= 4) markWeak(p.peer);
@@ -3889,6 +3935,7 @@ function clearInk(target, fromId) {
 }
 
 function setPen(tile, id, on) {
+  if (on && !tile.pen) window.Relatos.did('caneta');
   tile.pen = on;
   tile.el.classList.toggle('pen-on', on);
   if (tile.penBtn) tile.penBtn.classList.toggle('active', on);
@@ -4064,6 +4111,7 @@ function attachInteractions(tile, id) {
       e.stopPropagation();
       const target = ownerKey(id);
       sendRelay(null, { kind: 'react', target, emoji, th: window.Themes.current });
+      window.Relatos.did('emote');
       showReaction(target, emoji, state.myName);
     };
     b.ondblclick = (e) => e.stopPropagation();
@@ -4182,6 +4230,7 @@ async function saveClip(id) {
   try {
     const r = await window.Clips.save(id);
     if (!r) { toast('Ainda não há imagem suficiente para o clipe. Espere alguns segundos.', 'error'); return; }
+    window.Relatos.did('clipe');
     toast(`Clipe de ${Math.round(r.seconds)} s salvo em Vídeos\\Tela Amigos.`);
   } catch (e) {
     toast(`Não consegui salvar o clipe: ${e.message}`, 'error');
@@ -4318,6 +4367,7 @@ async function toggleRecording(id) {
   }
   const stream = tileStream(id);
   if (!stream || !stream.getVideoTracks().length) { toast('Essa tela não está transmitindo nada para gravar.', 'error'); return; }
+  window.Relatos.did('gravacao');
   const opts = {
     compose: () => (tile && !tile.camBox.classList.contains('hidden')) ? { video: tile.camVideo, pos: camPos(tile) } : null,
     source: () => tileStream(id), // a trilha pode trocar no meio da gravação: sempre a atual
@@ -4504,6 +4554,7 @@ async function healthSender(sh) {
     // (gaming = um jogo desenhando o tempo todo; navegador/player em tela cheia não conta: lá,
     //  nenhum quadro novo é só vídeo pausado ou página parada)
     const capFps = ns && sh.native ? ns.captureFps : null;
+    sh.outFps = Math.round(outFps);
     sendRelay(null, { kind: 'health', direct: !!sh.direct, cpu: state.lightMode || cpu, cap: capFps, target: (state.lightMode ? 30 : (sh.settings && sh.settings.fps) || 60), gaming: gameDrawing(), out: Math.round(outFps), sw: sh.soft || null });
   }
 }
@@ -5171,7 +5222,7 @@ function enterRoom() {
   paintPhotoButtons();
   // primeira sala de uma instalação nova: o tour mostra onde fica cada coisa (só uma vez; nunca em teste)
   setTimeout(() => {
-    if (underTest !== false || $('#room').classList.contains('hidden') || window.News.isOpen() || window.ThemePicker.isOpen()) return;
+    if (underTest !== false || $('#room').classList.contains('hidden') || window.News.isOpen() || window.ThemePicker.isOpen() || window.Relatos.isOpen()) return;
     window.Tour.auto('sala', NEW_USER);
   }, 1200);
 }
@@ -5835,6 +5886,7 @@ async function toggleCamera() {
       if ($('#room').classList.contains('hidden')) { stream.getTracks().forEach((t) => t.stop()); return; }
       state.camera = { stream, track: stream.getVideoTracks()[0] };
       state.camera.track.contentHint = 'motion';
+      window.Relatos.did('camera');
     } catch (e) {
       toast(`Não consegui abrir a câmera: ${e.message}`, 'error');
       return;
@@ -6343,6 +6395,7 @@ async function startSecond(src) {
   updateShare2Button();
   for (const peer of state.peers.values()) { applySendParams(peer); sendState(peer.id); }
   render();
+  window.Relatos.did('tela2');
   toast('2ª tela no ar: aparece no canto da sua tela para os amigos.');
 }
 function stopSecond(silent = false) {
@@ -6407,6 +6460,7 @@ async function takeShot(id) {
     const file = await window.native.saveShot(await blob.arrayBuffer(), tileName(id) + (tile.swapped ? ' (2a tela)' : ''));
     toast(`Foto ${c.width}x${c.height} salva em Imagens\\Tela Amigos e copiada (Ctrl+V para colar).`);
     console.log('foto salva', file);
+    window.Relatos.did('foto');
     return file;
   } catch (e) {
     toast(`Falha ao salvar a foto: ${e.message}`, 'error');
@@ -7068,6 +7122,7 @@ function initRoomUi() {
   $('#btn-phone').onclick = () => {
     if (!isOnlineCode(state.hostIp)) { toast('O celular só entra em sala online (as que têm código de 6 letras). Crie uma sala online para assistir pelo celular.', 'error'); return; }
     window.native.copy(phoneLink(state.hostIp));
+    window.Relatos.did('celular');
     toast('Link copiado. Quem abrir no celular entra nesta sala só para assistir (sem instalar nada).');
   };
 
@@ -7076,6 +7131,7 @@ function initRoomUi() {
     // Esc: no Electron a tela cheia NÃO sai sozinha com Esc (no Chrome sai)
     if (e.key === 'Escape') {
       if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+      if (window.Relatos.isOpen()) return; // a pergunta do envio de erros só fecha com uma resposta
       if (window.News.isOpen()) { window.News.close(); return; }
       if (window.ThemePicker.isOpen()) { window.ThemePicker.close(); return; }
       if (window.SoundBlock.isOpen()) { window.SoundBlock.close(); return; }
@@ -7090,7 +7146,7 @@ function initRoomUi() {
       if ($('#share-modal').classList.contains('hidden') && state.layout === 'focus') { state.layout = 'grid'; render(); return; }
     }
     if (e.target.matches('input, select, textarea') || $('#room').classList.contains('hidden')) return;
-    if (window.News.isOpen() || window.ThemePicker.isOpen() || window.SoundBlock.isOpen()) return; // com as novidades (ou os temas, os sons) na frente, as teclas da sala (G, F, S, P...) esperam
+    if (window.News.isOpen() || window.ThemePicker.isOpen() || window.SoundBlock.isOpen() || window.Relatos.isOpen()) return; // com as novidades (ou os temas, os sons) na frente, as teclas da sala (G, F, S, P...) esperam
     if (e.ctrlKey && e.key === '0') { // Ctrl+0: tira o zoom de todas as telas
       for (const t of [meTile, ...[...state.peers.values()].map((p) => p.tile)]) if (t && t.resetZoom) t.resetZoom();
       e.preventDefault();
@@ -7164,6 +7220,20 @@ initLobby();
 initRoomUi();
 initUpdates();
 window.ThemePicker.init(); // "Escolher tema": a lista de tema abre a galeria
+// erros e uso (relatos.js): a pergunta só aparece com o app à vista e sem nada na frente
+window.Relatos.init({
+  server: () => onlineServer().replace(/^ws/, 'http'),
+  name: () => state.myName || localStorage.getItem('name') || '',
+  now: reportNow,
+  names: reportNames,
+  options: () => ({
+    tema: window.Themes.current, tamanho: Math.round(uiZoomNow * 100), servidor: localStorage.getItem('sfu') === '1' ? 1 : 0,
+    trocaDireta: localStorage.getItem('autoDirect') !== '0' ? 1 : 0, nivelador: localStorage.getItem('leveler') !== '0' ? 1 : 0,
+    clipesPC: localStorage.getItem('clipSys') !== '0' ? 1 : 0, sonsBloqueados: window.SoundBlock.exes().length,
+  }),
+  free: () => state.windowSeen !== false && !state.share && !gameDrawing() && !window.Tour.isOpen() && !document.querySelector('.modal:not(.hidden)') && $('#adjust-panel').classList.contains('hidden'),
+  changed: () => { for (const p of state.peers.values()) sendState(p.id); },
+});
 window.News.init(); // novidades da versão: abre sozinha uma vez depois de cada atualização
 // tour da primeira vez na tela de entrada: só em instalação nova, nunca em teste nem por cima de outra janela
 window.native.testing().then((testing) => {

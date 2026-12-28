@@ -21,7 +21,7 @@ window.SoundBlock = (() => {
 
   function set(exe, name, on) {
     const l = list().filter((x) => x.exe !== exe);
-    if (on) l.push({ exe, name });
+    if (on) { l.push({ exe, name }); window.Relatos.did('bloqueio'); }
     localStorage.setItem(KEY, JSON.stringify(l));
     window.Helper.audioBlock(exes());
     paintButtons();

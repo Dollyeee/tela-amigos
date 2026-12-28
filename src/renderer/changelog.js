@@ -16,6 +16,28 @@
 //          `node scripts/news-prints.js <versão>`. Versão sem nada para a pessoa acessar (só consertos): how: []
 const CHANGELOG = [
   {
+    v: '1.0.81',
+    title: 'O app pode avisar sozinho quando algo dá errado',
+    items: [
+      '**Enviar erros e uso:** o app pergunta uma vez se pode mandar os erros e como ele roda no seu PC. Assim os problemas são consertados sem precisar pedir diagnóstico para cada um. Quem não quiser usa o app igual.',
+      '**Vai, com o seu apelido:** erros e quedas, versão do app, peças do PC, jogo aberto, o que você usa no app e o tempo e a qualidade das transmissões.',
+      '**Nunca vai:** imagem, som, chat, IP, código da sala, nomes de janelas e de pastas.',
+      '**Conserto:** com uns amigos recebendo pelo servidor de vídeo e outros direto, a qualidade às vezes parava de se ajustar à internet.',
+      'O registro de erros agora guarda o motivo das falhas de conexão. Antes, uma parte delas ficava sem explicação.',
+      'toddy bucha',
+    ],
+    how: [
+      {
+        title: 'Como escolher (e mudar depois) o envio de erros',
+        steps: [
+          { img: '1.0.81-relatos-1', text: 'Quando o app perguntar, clique em **Pode enviar** ou **Não enviar**.' },
+          { img: '1.0.81-relatos-2', text: 'Para mudar depois, abra **Opções** na sala.' },
+          { img: '1.0.81-relatos-3', text: 'Em Geral, ligue ou desligue **Enviar erros e uso**.' },
+        ],
+      },
+    ],
+  },
+  {
     v: '1.0.80',
     title: 'Escolha os sons que não vão na transmissão',
     items: [

@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const http = require('http');
 const { spawn } = require('child_process');
+const reports = require('./reports');
 
 // registro do processo principal: na memória (diagnóstico) e em arquivo, para sobreviver a
 // um fechamento inesperado (userData/logs/tela-amigos.log, com rodízio em ~1 MB)
@@ -27,10 +28,13 @@ function writeLogLine(line) {
     if (++logWrites % 500 === 0 && fs.statSync(logFile).size > 2_000_000) { fs.renameSync(logFile, `${logFile}.1`); }
   } catch {}
 }
+const mainErrors = []; // avisos e erros daqui, para o relatório de quem aceitou enviar (a página busca: renderer/relatos.js)
 for (const level of ['log', 'warn', 'error']) {
   const orig = console[level].bind(console);
   console[level] = (...args) => {
-    writeLogLine(`${new Date().toISOString()} [${level}] ${args.map((a) => (a && a.stack) || String(a)).join(' ')}`);
+    const text = args.map((a) => (a && a.stack) || String(a)).join(' ');
+    writeLogLine(`${new Date().toISOString()} [${level}] ${text}`);
+    if (level !== 'log') { mainErrors.push({ level, text: text.slice(0, 2000) }); if (mainErrors.length > 50) mainErrors.shift(); }
     orig(...args);
   };
 }
@@ -297,8 +301,10 @@ function createWindow() {
     console.error(`interface caiu: ${details.reason} (código ${details.exitCode})`);
     if (details.reason === 'clean-exit') return;
     recoveredFrom = details.reason;
+    reportKeeper.crashed();
     setTimeout(() => { if (win && !win.isDestroyed()) win.reload(); }, 1000);
   });
+  win.on('session-end', () => reportKeeper.closing()); // o Windows está desligando: não é queda
   win.webContents.on('unresponsive', () => console.warn('interface sem responder'));
   win.webContents.on('responsive', () => console.warn('interface voltou a responder'));
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -661,6 +667,13 @@ function setupAutoUpdate() {
 ipcMain.handle('app:version', () => app.getVersion());
 // cópia aberta por um script de teste: a tela de novidades não abre sozinha por cima do que o teste confere
 ipcMain.handle('app:testing', () => !!process.env.TELA_TEST_SCRIPT);
+// relatório de erros e uso: só é chamado depois do "sim" da pessoa (renderer/relatos.js); a limpeza do texto é no reports.js
+ipcMain.handle('report:errors', () => mainErrors.splice(0));
+ipcMain.handle('report:pc', () => reports.pcInfo());
+const reportKeeper = reports.keeper(path.join(app.getPath('userData'), 'relato-atual.json'));
+ipcMain.on('report:keep', (_e, cur) => reportKeeper.keep(cur ? String(cur) : null, quitting));
+ipcMain.handle('report:left', () => reportKeeper.left());
+ipcMain.handle('report:send', (_e, server, report, opts) => reports.send(String(server), report, opts || {}));
 // a codificação de vídeo pela placa está ligada no Chromium do app? ("enabled"; "disabled_software" quando ele a
 // desliga, por exemplo depois de a placa travar) — vale para todas as transmissões, mesmo sem o nome do encoder
 ipcMain.handle('gpu:status', () => {
@@ -1171,6 +1184,7 @@ let quitGen = 0; // abrir o app de novo durante o fechamento cancela o fechament
 let updaterRef = null;
 app.on('before-quit', (e) => {
   quitting = true;
+  reportKeeper.closing();
   if (quitPrepared) return;
   quitPrepared = true;
   e.preventDefault();
