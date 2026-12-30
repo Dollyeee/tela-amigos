@@ -78,6 +78,7 @@ static class Program
     static int videoGen;              // cada video-start/stop novo invalida os anteriores
     static volatile bool videoStuckWarned;
     static Timer? videoWatchdog;
+    static int videoHungChecks;
     const double VideoStuckSecs = 12;
 
     static double VideoBusySecs()
@@ -114,6 +115,11 @@ static class Program
                 videoStuckWarned = true;
                 SendJson(new { type = "video-stuck", message = StuckMessage() });
             }
+            // A transmissão no ar parou dentro de uma chamada da placa: não saem quadros nem estatísticas, e o app esperava para
+            // sempre com a tela congelada para todos. Duas conferências seguidas (a volta da suspensão não conta) e avisa.
+            var v = video;
+            if (v != null && VideoBusySecs() == 0 && v.TickSilentSecs > 8) { if (++videoHungChecks >= 2) { videoHungChecks = 0; v.FailHung(); } }
+            else videoHungChecks = 0;
         }, null, 2000, 2000);
     }
 
@@ -672,12 +678,13 @@ static class AudioApps
         {
             try
             {
+                using var _ = dev; // (a cada 2 s durante a transmissão: sem soltar, os objetos do Windows se acumulavam até o .NET recolher)
                 var mgr = dev.AudioSessionManager;
                 mgr.RefreshSessions();
                 var sessions = mgr.Sessions;
                 for (int i = 0; i < sessions.Count; i++)
                 {
-                    var s = sessions[i];
+                    using var s = sessions[i];
                     if (s.IsSystemSoundsSession) continue;
                     int pid = (int)s.GetProcessID;
                     if (pid != 0 && map.ContainsKey(pid)) pids.Add(pid);
@@ -1003,6 +1010,7 @@ sealed class Mixer : IDisposable
     readonly object capLock = new();
     readonly List<Task> starting = new();               // ativações em andamento (esperadas no Dispose)
     readonly Dictionary<int, DateTime> failedUntil = new(); // pid que falhou: espera antes de tentar de novo
+    readonly Dictionary<int, int> failCount = new();        // ...e quantas vezes seguidas
     volatile bool running = true;
     Thread? mixThread;
     Timer? scanTimer;
@@ -1026,9 +1034,17 @@ sealed class Mixer : IDisposable
         lock (capLock) { starting.RemoveAll(x => x.IsCompleted); starting.Add(t); }
     }
 
+    bool Transmission => packetType == 2; // (os clipes usam esta mesma classe, com o pacote 4: lá nada muda)
+
     public void Start()
     {
         if (deviceId != null) scanTimer = new Timer(_ => CheckDevice(), null, 0, 2000);
+        else if (appPid != 0 && Transmission)
+        {
+            appTarget = appPid;
+            appExe = ProcTree.Snapshot().TryGetValue(appPid, out var i) ? i.Exe : "";
+            scanTimer = new Timer(_ => CheckApp(), null, 0, 2000);
+        }
         else if (appPid != 0) StartCapture(appPid);
         else scanTimer = new Timer(_ => Scan(), null, 0, 2000);
         mixThread = new Thread(MixLoop) { IsBackground = true, Priority = ThreadPriority.Highest, Name = "mixer" };
@@ -1038,7 +1054,50 @@ sealed class Mixer : IDisposable
     /// a lista de bloqueados mudou: olha de novo já
     public void Rescan() { try { scanTimer?.Change(0, 2000); } catch (ObjectDisposedException) { } }
 
-    void Scan() { lock (scanLock) ScanNow(); }
+    // "Só: <programa>": religa se a captura cair e, se o programa for fechado e aberto de novo, segue o novo. Antes a captura era
+    // ligada uma vez só: reabrir o jogo no meio da transmissão deixava os amigos sem som até transmitir de novo.
+    int appTarget;
+    string appExe = "";
+    void CheckApp()
+    {
+        if (!Monitor.TryEnter(scanLock)) return;
+        try
+        {
+            if (!running) return;
+            var map = ProcTree.Snapshot();
+            int pid = appTarget;
+            if (appExe.Length > 0 && !(map.TryGetValue(pid, out var cur) && cur.Exe == appExe))
+            {
+                // o de antes fechou: o mesmo programa aberto de novo (de preferência o que já tem som)
+                var again = map.Where(k => k.Value.Exe == appExe).Select(k => ProcTree.Root(k.Key, map)).Distinct().ToList();
+                if (again.Count > 0)
+                {
+                    var withSound = AudioApps.SessionRoots(map, selfPid);
+                    pid = again.FirstOrDefault(withSound.Contains, again[0]);
+                }
+            }
+            ProcessCapture? old = null;
+            bool need;
+            lock (capLock)
+            {
+                if (captures.TryGetValue(appTarget, out var c) && (c.Dead || pid != appTarget)) { captures.Remove(appTarget); old = c; }
+                appTarget = pid;
+                need = !captures.ContainsKey(pid) && (map.ContainsKey(pid) || appExe.Length == 0)
+                    && !(failedUntil.TryGetValue(pid, out var until) && until > DateTime.UtcNow);
+            }
+            old?.Dispose(); // fora da trava (espera a thread da captura)
+            if (need) StartCapture(pid);
+        }
+        catch (Exception ex) { try { Program.SendJson(new { type = "warn", message = ex.Message }); } catch { } }
+        finally { Monitor.Exit(scanLock); }
+    }
+
+    // (se a olhada anterior ainda não terminou, esta fica para a próxima: elas se empilhavam e a parada podia não esperar todas)
+    void Scan()
+    {
+        if (!Monitor.TryEnter(scanLock)) return;
+        try { ScanNow(); } finally { Monitor.Exit(scanLock); }
+    }
     void ScanNow()
     {
         if (!running) return;
@@ -1096,15 +1155,22 @@ sealed class Mixer : IDisposable
         {
             await cap.StartAsync(captureMode);
             bool stillWanted;
-            lock (capLock) stillWanted = running && captures.TryGetValue(pid, out var c) && c == cap;
+            lock (capLock) { stillWanted = running && captures.TryGetValue(pid, out var c) && c == cap; failCount.Remove(pid); }
             if (!stillWanted) cap.Dispose(); // o mixer foi encerrado enquanto iniciava
         }
         catch (OperationCanceledException) { cap.Dead = true; }
         catch (Exception ex)
         {
             cap.Dead = true;
-            lock (capLock) failedUntil[pid] = DateTime.UtcNow.AddSeconds(30); // não insiste a cada 2 s
-            Program.SendJson(new { type = "warn", message = pid == -1 ? $"Falha ao capturar a saída de som escolhida: {ex.Message}" : $"Falha ao capturar o som de {(cap.Exe.Length > 0 ? cap.Exe : "?")} (pid {pid}): {ex.Message}" });
+            // tenta de novo em 2, 4, 8, 16 e depois a cada 30 s. (Era 30 s já na primeira falha, e uma falha é comum logo que o
+            // programa abre: o som dele só entrava meio minuto depois)
+            int fails;
+            lock (capLock)
+            {
+                fails = failCount[pid] = failCount.GetValueOrDefault(pid) + 1;
+                failedUntil[pid] = DateTime.UtcNow.AddSeconds(Math.Min(30, 1 << Math.Min(fails, 5)));
+            }
+            if (fails is 1 or 5) Program.SendJson(new { type = "warn", message = pid == -1 ? $"Falha ao capturar a saída de som escolhida: {ex.Message}" : $"Falha ao capturar o som de {(cap.Exe.Length > 0 ? cap.Exe : "?")} (pid {pid}): {ex.Message}" });
         }
     }
 
@@ -1137,6 +1203,8 @@ sealed class Mixer : IDisposable
         var outBytes = new byte[BlockSamples * 2];
         var sw = Stopwatch.StartNew();
         long blocksSent = 0;
+        double gain = 1; // o limitador: vários programas altos ao mesmo tempo somam mais do que cabe e o som estalava
+        if (Transmission) timeBeginPeriod(1); // Thread.Sleep(1) de verdade: sem isto (som sem a captura nativa) são ~15 ms e o som sai aos trancos
         try
         {
             while (running)
@@ -1165,6 +1233,24 @@ sealed class Mixer : IDisposable
                     }
                     else c.EmptyBlocks = 0;
                 }
+                if (Transmission)
+                {
+                    int peak = 0;
+                    for (int i = 0; i < BlockSamples; i++) peak = Math.Max(peak, Math.Abs(mix[i]));
+                    double want = peak > 32000 ? 32000.0 / peak : 1;
+                    if (want < 1 || gain < 1)
+                    {
+                        // abaixa em 1 ms, volta devagar (~0,2 s)
+                        double next = want < gain ? want : Math.Min(want, gain + (1 - gain) * 0.05 + 0.0005);
+                        int ramp = want < gain ? BlockFrames / 10 : BlockFrames;
+                        for (int f = 0; f < BlockFrames; f++)
+                        {
+                            double g = f < ramp ? gain + (next - gain) * (f + 1) / ramp : next;
+                            for (int c = 0; c < Program.Channels; c++) mix[f * Program.Channels + c] = (int)(mix[f * Program.Channels + c] * g);
+                        }
+                        gain = next;
+                    }
+                }
                 for (int i = 0; i < BlockSamples; i++)
                 {
                     int v = Math.Clamp(mix[i], short.MinValue, short.MaxValue);
@@ -1176,15 +1262,20 @@ sealed class Mixer : IDisposable
             }
         }
         catch { /* encerrando */ }
+        finally { if (Transmission) timeEndPeriod(1); }
     }
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
 
     public void Dispose()
     {
         running = false;
         if (scanTimer != null)
         {
-            using var done = new ManualResetEvent(false);
-            if (scanTimer.Dispose(done)) done.WaitOne(3000); // espera um Scan em andamento terminar
+            // espera um Scan em andamento terminar. (Se ele passar dos 3 s, o aviso fica para trás: soltá-lo antes da hora derrubava
+            // o auxiliar inteiro quando o relógio fosse usar)
+            var done = new ManualResetEvent(false);
+            if (!scanTimer.Dispose(done) || done.WaitOne(3000)) done.Dispose();
         }
         // ativações ainda em andamento terminam antes (senão ligariam a captura depois do fim)
         Task[] pend;

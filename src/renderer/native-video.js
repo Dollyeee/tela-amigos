@@ -221,10 +221,18 @@ window.NativeVideo = (() => {
     return null;
   }
 
-  let lastKeyAsk = 0;
+  // Quadro-chave para a MINHA prévia. Ele vai para todos e é grande: na "Nativa direta", se a prévia falhar sem parar
+  // (o decodificador deste PC não aguenta), os pedidos ficam cada vez mais espaçados (até 30 s). No adaptativo a prévia
+  // é o que alimenta o envio para os amigos: sempre a cada 1 s.
+  let lastKeyAsk = 0, keyWait = 1000, keyLater = null;
   function requestKey() {
-    if (Date.now() - lastKeyAsk < 1000) return;
-    lastKeyAsk = Date.now();
+    const now = Date.now(), left = lastKeyAsk + (inject ? keyWait : 1000) - now;
+    if (left > 0) {
+      if (!keyLater) keyLater = setTimeout(() => { keyLater = null; if (running && !decoderReady && (previewOn || !inject)) requestKey(); }, left);
+      return;
+    }
+    keyWait = now - lastKeyAsk < keyWait + 20000 ? Math.min(30000, keyWait * 2) : 1000;
+    lastKeyAsk = now;
     if (pushKey) pushKey(); else window.Helper.videoKey();
   }
   function makePreviewDecoder() {

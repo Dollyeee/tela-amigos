@@ -25,6 +25,16 @@ try { run(`node scripts/news-test.js${process.argv.includes('--no-notes') ? '' :
   process.exit(1);
 }
 
+// O "git add -A" lá embaixo leva tudo o que está na pasta para o repositório público: mudança no servidor das salas que
+// ainda não foi publicada nem commitada para aqui (guarde com "git stash" ou faça o commit antes).
+const serverClean = () => {
+  const dirty = out('git status --porcelain online-server');
+  if (!dirty) return;
+  console.error(`\nHá mudanças não commitadas em online-server:\n${dirty}\nGuarde ou faça o commit delas antes. Versão NÃO publicada.`);
+  process.exit(1);
+};
+serverClean();
+
 // a página "Assistir no celular" (docs/assistir) usa cópias do sdp.js e do sfu.js do app: atualiza antes de testar e publicar
 run('node scripts/web-sync.js');
 
@@ -40,6 +50,7 @@ if (!process.argv.includes('--skip-test')) {
   }
 }
 
+serverClean(); // de novo: o teste demora, e dá tempo de mexer
 if (!skipBump) {
   pkg.version = next;
   fs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + '\n');

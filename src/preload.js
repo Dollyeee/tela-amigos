@@ -40,10 +40,10 @@ contextBridge.exposeInMainWorld('native', {
   onWindowSeen: (cb) => ipcRenderer.on('window:seen', (_e, seen) => cb(!!seen)),
   appPids: () => ipcRenderer.invoke('app:pids'),                     // os processos do app, para o "Uso do PC"
   trayStatus: (s) => ipcRenderer.send('tray:status', s),
-  saveClip: (name, buffer) => ipcRenderer.invoke('clip:save', name, buffer),
+  saveClip: (name, buffer, quiet) => ipcRenderer.invoke('clip:save', name, buffer, quiet), // quiet: jogando, não abre a pasta
   recOpen: (name) => ipcRenderer.invoke('rec:open', name),
   recWrite: (handle, data, position) => ipcRenderer.send('rec:write', handle, data, position),
-  recClose: (handle, empty) => ipcRenderer.invoke('rec:close', handle, empty),
+  recClose: (handle, empty, quiet) => ipcRenderer.invoke('rec:close', handle, empty, quiet),
   onRecError: (cb) => ipcRenderer.on('rec:error', (_e, info) => cb(info)),
   pointer: (p) => ipcRenderer.send('pointer:show', p),
   pointerHide: (id) => ipcRenderer.send('pointer:hide', id),

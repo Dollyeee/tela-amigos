@@ -249,7 +249,7 @@ async function sendMyDiag(peer, viaRelay) {
     const part = { i, n, data: text.slice(i * CH, (i + 1) * CH) };
     if (viaRelay) { sendRelay(peer.id, { kind: 'diag-part', ...part }); await new Promise((r) => setTimeout(r, 60)); continue; }
     dcSend(peer, { t: 'diag-part', ...part });
-    while (peer.dc.bufferedAmount > (1 << 20)) await new Promise((r) => setTimeout(r, 50));
+    while (peer.dc.readyState === 'open' && peer.dc.bufferedAmount > (1 << 20)) await new Promise((r) => setTimeout(r, 50));
   }
 }
 
@@ -567,7 +567,7 @@ function formatCapTest(rep, meta = {}) {
 // Tons curtos gerados na hora (sem arquivos). Volume baixo para não atrapalhar o jogo/voz.
 const Sfx = (() => {
   let ctx = null;
-  const tones = { join: [660, 880], leave: [700, 470], share: [523, 659, 784], chat: [990] };
+  const tones = { join: [660, 880], leave: [700, 470], share: [523, 659, 784], chat: [990], salvo: [880, 1175] };
   return {
     play(kind) {
       if (localStorage.getItem('sounds') === '0') return;
@@ -677,8 +677,9 @@ async function autoJoinOnStart() {
     if ($('#lobby').classList.contains('hidden') || Date.now() > deadline || localStorage.getItem('autoJoin') !== '1') return;
     // a pessoa começou a digitar outra sala: não fica voltando para a de antes
     if (role !== 'host' && ip && $('#host-ip').value.trim() && $('#host-ip').value.trim() !== ip) return;
+    if (document.activeElement === $('#name') && $('#name').value.trim() !== name) { await new Promise((r) => setTimeout(r, 3000)); continue; }
     if (!$('#btn-join').disabled) {
-      $('#name').value = name;
+      if (!$('#name').value.trim()) $('#name').value = name;
       if (role === 'host') { $('#btn-host').click(); }
       else if (ip) { joinRoom(ip); }
       else return;
@@ -815,14 +816,18 @@ function renderRooms() {
   }
 }
 
+let discoverKey = '';
 async function discoverLoop() {
   for (;;) {
-    if (!$('#lobby').classList.contains('hidden')) {
-      $('#rooms-searching').textContent = 'procurando...';
-      discovered = await window.native.discoverRooms().catch(() => []);
-      $('#rooms-searching').textContent = discovered.length ? `${discovered.length} encontrada(s)` : '';
-      renderRooms();
-    }
+    try {
+      if (!$('#lobby').classList.contains('hidden') && state.windowSeen !== false) { // (minimizado não procura)
+        $('#rooms-searching').textContent = 'procurando...';
+        discovered = await window.native.discoverRooms().catch(() => []);
+        $('#rooms-searching').textContent = discovered.length ? `${discovered.length} encontrada(s)` : '';
+        const key = JSON.stringify(discovered);
+        if (key !== discoverKey) { discoverKey = key; renderRooms(); } // igual: não refaz a lista embaixo do mouse
+      }
+    } catch (e) { console.warn('procurar salas', e); }
     await new Promise((r) => setTimeout(r, 4000));
   }
 }
@@ -943,6 +948,16 @@ function openSocket(ip, reconnecting) {
   state.ws = ws;
   let opened = false;
   let lastMsg = Date.now();
+  // conexão morta: não espera o fechamento "educado" (o Chromium leva até ~10 s esperando a resposta que não vem)
+  const drop = () => {
+    const f = ws.onclose;
+    if (!f || ws !== state.ws) return;
+    ws.onclose = null;
+    try { ws.close(); } catch {}
+    f();
+  };
+  // a internet voltou ou o PC acordou: se a sala está quieta há mais de 10 s, a conexão de antes já era
+  state.checkLink = () => { if (ws === state.ws && opened && Date.now() - lastMsg > 10000) drop(); };
   const timeout = setTimeout(() => { if (!opened) ws.close(); }, 6000);
 
   ws.onopen = () => {
@@ -955,7 +970,7 @@ function openSocket(ip, reconnecting) {
     clearInterval(heartbeat);
     heartbeat = setInterval(() => {
       if (ws !== state.ws) return;
-      if (Date.now() - lastMsg > 15000) { ws.close(); return; }
+      if (Date.now() - lastMsg > 15000) { drop(); return; }
       if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' }));
     }, 5000);
   };
@@ -987,6 +1002,7 @@ function openSocket(ip, reconnecting) {
   };
 }
 
+window.addEventListener('online', () => { if (state.checkLink && !$('#room').classList.contains('hidden')) state.checkLink(); });
 let reconnectTry = 0;
 let reconnectTimer = null;
 function scheduleReconnect(ip) {
@@ -1020,9 +1036,11 @@ function onSignal(msg) {
       setReconnectBanner(false);
       state.resume = { id: msg.id, token: msg.token };
       if (wasInRoom) {
-        if (!msg.resumed || msg.id !== state.myId) {
-          // a sala reiniciou (ou o lugar expirou): recomeça as conexões com todo mundo
-          for (const id of [...state.peers.keys()]) removePeer(id);
+        const resumed = !!msg.resumed && msg.id === state.myId;
+        if (!resumed) {
+          // a sala reiniciou (ou o lugar expirou): os números mudaram e as conexões recomeçam. A tela de cada
+          // amigo fica guardada até ele voltar (com o som, a tela cheia, o replay... do jeito que estavam)
+          parkPeers();
           state.myId = msg.id;
           window.Sfu.reset();
           sfuRecover('a sala reiniciou', false);
@@ -1033,8 +1051,11 @@ function onSignal(msg) {
           // mesmo número, outra pessoa: conexão velha de quem já saiu
           for (const p of msg.peers) { const ex = state.peers.get(p.id); if (ex && ex.name !== p.name) removePeer(p.id); }
         }
-        for (const p of msg.peers) createPeer(p.id, p.name);
+        for (const p of msg.peers) comePeer(p.id, p.name);
         for (const peer of state.peers.values()) {
+          // (a sala reiniciou: as conexões acabaram de ser criadas e o estado já foi. Pedir o dele aqui fazia as versões
+          // antigas desfazerem a oferta que ainda estava a caminho: ver unstickNegotiation)
+          if (!resumed || peer.parked) continue;
           sendState(peer.id);
           sendPhoto(peer.id);
           // o que eles mandaram enquanto eu estava fora se perdeu: pede o estado de novo
@@ -1065,6 +1086,7 @@ function onSignal(msg) {
       // um número que eu já conheço entrando "de novo" é outra conexão (ex.: a sala reiniciou e
       // recomeçou a numeração): a conexão antiga com esse número não serve mais
       if (state.peers.has(msg.id)) removePeer(msg.id);
+      if (parkedPeer(msg.name)) { comePeer(msg.id, msg.name); break; } // voltou depois de a sala reiniciar: não é novidade
       window.Vida.mark(msg.id, 'entrou'); // antes de criar: a pessoa já aparece na lista chegando
       createPeer(msg.id, msg.name);
       toast(`${msg.name} entrou na sala`);
@@ -1104,14 +1126,112 @@ function onSignal(msg) {
   }
 }
 
-// Uma oferta enviada durante uma queda da sala se perdeu: a conexão ficaria presa em
-// "have-local-offer" e nunca mais renegociaria. Desfaz e negocia de novo.
+// A sala reiniciou: os números de todo mundo mudaram. Os amigos que eu já tinha ficam guardados (com "~" no número,
+// que a sala não conhece) esperando voltar com o número novo; quem não volta em 20 s saiu mesmo.
+// Antes eles eram tirados e criados do zero: a tela voltava muda, saía da tela cheia e o replay desligava.
+function parkPeers() {
+  for (const peer of [...state.peers.values()]) {
+    if (peer.parked) continue;
+    retirePeer(peer, false);
+    peer.sfuPub = null; // a sessão dele no servidor de vídeo era da sala anterior: o estado novo traz a de agora
+    peer.parked = true;
+    peer.conn = 'connecting';
+    renamePeer(peer, `~${peer.id}`);
+    setTimeout(() => {
+      if (state.peers.get(peer.id) !== peer) return; // voltou
+      toast(`${peer.name} saiu`);
+      removePeer(peer.id);
+    }, 20000);
+  }
+}
+const parkedPeer = (name) => [...state.peers.values()].find((p) => p.parked && p.name === name) || null;
+// alguém da sala: novo, ou de volta depois de a sala reiniciar (fica com a tela que estava guardada)
+function comePeer(id, name) {
+  if (state.peers.has(id)) return;
+  const old = parkedPeer(name);
+  if (old) renamePeer(old, id);
+  createPeer(id, name, { from: old });
+}
+// o número do amigo mudou: a tela, a ordem, o replay e a sobreposição seguem com ele
+function renamePeer(peer, id) {
+  const from = peer.id;
+  const all = [...state.peers];
+  state.peers.clear();
+  for (const [k, p] of all) state.peers.set(p === peer ? id : k, p); // na mesma posição da lista
+  peer.id = id;
+  if (peer.tile) {
+    peer.tile.el.dataset.id = id;
+    for (const set of peer.tile.onId) set(id);
+  }
+  state.order = state.order.map((x) => (x === from ? id : x));
+  if (state.hidden.delete(from)) state.hidden.add(id);
+  if (state.focusId === from) state.focusId = id;
+  if (state.pipId === from) state.pipId = id;
+  if (histOpen === from) histOpen = id;
+  if (overlayWins.has(from)) { overlayWins.set(id, overlayWins.get(from)); overlayWins.delete(from); }
+  window.Clips.rename(from, id);
+}
+
+// A oferta (ou a resposta dela) pode ter se perdido numa queda da sala: a conexão ficaria presa em "have-local-offer"
+// e nunca mais renegociaria. Manda A MESMA oferta de novo, se continuar sem resposta. Antes ela era desfeita e feita
+// outra: a nova sai com outra numeração, e quem já tinha recebido a primeira (ou estava com ela a caminho) recusava a
+// segunda ("order of m-lines"), e a conexão inteira era refeita. Acontecia com todo mundo a cada vez que a sala reiniciava.
+// Os endereços de rede mandados durante a queda também se perdem: a negociação fecha mas a conexão não começa (só
+// tentava de novo depois de 20 s).
 function unstickNegotiation(peer) {
-  if (peer.pc.signalingState !== 'have-local-offer') return;
-  peer.sigChain = peer.sigChain
-    .then(() => peer.pc.signalingState === 'have-local-offer' && peer.pc.setLocalDescription({ type: 'rollback' }))
-    .then(() => { peer.makingOffer = false; negotiate(peer); })
-    .catch((e) => console.warn('desfazer negociação', e));
+  const n = peer.offerN;
+  clearTimeout(peer.unstickTimer);
+  peer.unstickTimer = setTimeout(() => {
+    if (state.peers.get(peer.id) !== peer) return;
+    if (peer.pc.signalingState === 'have-local-offer') { if (peer.offerN === n) resendOffer(peer, 'a sala caiu no meio'); return; }
+    if (peer.pc.signalingState === 'stable' && ['new', 'connecting'].includes(peer.pc.connectionState)) {
+      console.warn(`conexão com ${peer.name} não começou depois da queda da sala: trocando os endereços de novo`);
+      try { peer.pc.restartIce(); } catch (e) { console.warn('reiniciar ICE', e); }
+    }
+  }, 1500);
+}
+function resendOffer(peer, why) {
+  const d = peer.pc.localDescription;
+  if (peer.pc.signalingState !== 'have-local-offer' || !d || d.type !== 'offer') return false;
+  peer.offerAt = Date.now();
+  peer.offerTries = (peer.offerTries || 0) + 1;
+  console.warn(`oferta para ${peer.name} sem resposta (${why}): mandando de novo`);
+  sendDesc(peer, d, { n: peer.offerN });
+  return true;
+}
+// Oferta sem resposta há 3 s com a sala no ar: manda de novo (3 vezes; depois a cada 10 s, no máximo 6). Repetir não
+// atrapalha: quem já respondeu só manda a mesma resposta outra vez
+function offerWatch(now = Date.now()) {
+  if (!state.ws || state.ws.readyState !== 1) return;
+  for (const peer of state.peers.values()) {
+    if (peer.pc.signalingState !== 'have-local-offer' || peer.makingOffer || !peer.offerAt) continue;
+    const tries = peer.offerTries || 0;
+    if (tries < 6 && now - peer.offerAt > (tries < 3 ? 3000 : 10000)) resendOffer(peer, `${Math.round((now - peer.offerAt) / 1000)} s`);
+  }
+}
+setInterval(() => offerWatch(), 2000);
+
+// Cada conexão entre mim e um amigo tem um número ("e"), que sobe 1 toda vez que ela é refeita e vai em cada mensagem
+// de negociação. Assim uma mensagem da conexão anterior, que ainda estava a caminho, não estraga a nova; e se o aviso
+// "refaz" se perder, o número maior já conta que o outro lado refez. Os dois refazendo ao mesmo tempo chegam ao mesmo
+// número e se entendem. Amigo em versão antiga não manda o número: vale como antes.
+function epochPeer(peer, data) {
+  const e = Number.isFinite(data.e) ? data.e : null;
+  if (e == null || e === peer.epoch) return peer;
+  if (e < peer.epoch) {
+    // ele ainda está na conexão anterior: normal por um instante; se o meu aviso se perdeu, este resolve
+    if (Date.now() - (peer.nudgeAt || 0) > 3000) { peer.nudgeAt = Date.now(); sendRelay(peer.id, { kind: 'rebuild', e: peer.epoch }); }
+    return null;
+  }
+  const id = peer.id;
+  rebuildPeer(id, false, e);
+  sendRelay(id, { kind: 'state-req' }); // o estado que ele mandou junto com o aviso também se perdeu
+  return state.peers.get(id) || null;
+}
+// uma descrição (oferta ou resposta) para o amigo; extra: { n } = número da oferta, { re } = a oferta que respondo
+function sendDesc(peer, d, extra) {
+  if (state.peers.get(peer.id) !== peer) return; // a conexão já foi refeita
+  sendRelay(peer.id, { kind: 'sdp', description: outDesc(peer, d), e: peer.epoch, ...extra });
 }
 
 function onRelay(from, data) {
@@ -1144,8 +1264,12 @@ function onRelay(from, data) {
       if (peer.sfuPub) sendRelay(from, { kind: 'sfu-pull', on: !!peer.sfuIn });
       break;
     // em fila por amigo: uma descrição/candidato nunca é processado no meio de outro
-    case 'sdp': peer.sigChain = peer.sigChain.then(() => handleDescription(peer, data.description)); break;
-    case 'ice': peer.sigChain = peer.sigChain.then(() => handleCandidate(peer, data.candidate)); break;
+    case 'sdp':
+    case 'ice': {
+      const p = epochPeer(peer, data); // null: é de uma conexão que já foi refeita
+      if (p) p.sigChain = p.sigChain.then(() => (data.kind === 'sdp' ? handleDescription(p, data.description, data) : handleCandidate(p, data.candidate)));
+      break;
+    }
     case 'state':
       {
         const was = peer.sharing;
@@ -1183,6 +1307,14 @@ function onRelay(from, data) {
         if (data.screenId) { peer.remoteScreenId = data.screenId; peer.remoteCamId = data.camId; resolveTracks(peer); }
         if (peer.hasCam && !hadCam && !data.sharing) toast(`${peer.name} ligou a câmera`);
         if ((data.sharing || peer.hasCam) && !state.order.includes(peer.id)) state.order.push(peer.id);
+        // parou de transmitir com a tela dele sendo gravada: espera um pouco (pode ser só uma troca) e salva o arquivo. Antes
+        // a gravação seguia escondida, só com o som do seu PC, até ele sair da sala
+        if (was && !data.sharing && window.Clips.isRecording(peer.id)) {
+          setTimeout(() => {
+            const p = state.peers.get(peer.id);
+            if (p && !p.sharing && window.Clips.isRecording(p.id)) toggleRecording(p.id);
+          }, 15000);
+        }
         if (data.sharing && !was) {
           toast(`${peer.name} começou a compartilhar`);
           Sfx.play('share');
@@ -1230,7 +1362,8 @@ function onRelay(from, data) {
       sendKeyFrame(peer);
       break;
     case 'rebuild': // o amigo vai refazer a conexão entre nós (tela travada): refaço a minha também
-      rebuildPeer(from, false);
+      if (Number.isFinite(data.e) && data.e <= peer.epoch) return; // aviso repetido, ou nós dois refizemos ao mesmo tempo
+      rebuildPeer(from, false, Number.isFinite(data.e) ? data.e : undefined);
       return;
     case 'sfu-rx': // quem recebe pelo servidor está perdendo pacotes/travando (a imagem é uma só para todos)
       if (data.bad) peer.sfuRxBad = [...(peer.sfuRxBad || []).filter((t) => Date.now() - t < 10000), Date.now()];
@@ -1292,12 +1425,21 @@ function onRelay(from, data) {
 }
 
 // ------------------------------------------------------------------ WebRTC
-function createPeer(id, name) {
-  if (state.peers.has(id)) return;
+// O que continua valendo quando a conexão com um amigo é refeita (o pc é outro, a pessoa é a mesma): a tela dele aqui
+// (som, tela cheia, zoom, sobreposição), as trilhas em exibição, o último estado dele e o que ele pediu de mim.
+// Antes tudo voltava ao zero: a tela dele ficava muda, saía da tela cheia, o replay e a gravação paravam, a
+// sobreposição fechava e aparecia "começou a compartilhar" de novo.
+// (O que é do servidor de vídeo e depende do outro lado, "ele puxa a minha tela" e as falhas, recomeça: ele avisa de novo.)
+const PEER_KEEP = ['tile', 'personEl', 'remoteStream', 'camStream', 'screen2Stream', 'sharing', 'sourceName', 'hasAudio', 'audioWhy', 'hasCam',
+  'share2', 'share2Name', 'canRebuild', 'reports', 'sfu2', 'h265', 'av1', 'mobile', 'health', 'quality', 'q',
+  'theyWant', 'theyWantH', 'theyWantKbps', 'theyWantFps', 'theyWant2', 'hadVpn', 'netTriedAt', 'netFailedAt',
+  'upMbps', 'measBoost', 'sfuPub', 'sfuIn', 'sfuCapUntil', 'sfuCapMs', 'sfuCapEnd'];
+function createPeer(id, name, { from = null, epoch = 0 } = {}) {
+  if (state.peers.has(id) && state.peers.get(id) !== from) return;
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, bundlePolicy: 'max-bundle' });
   const s = state.settings;
   const peer = {
-    id, name, pc,
+    id, name, pc, epoch,
     polite: Number(state.myId) > Number(id),
     makingOffer: false,
     ignoreOffer: false,
@@ -1350,6 +1492,7 @@ function createPeer(id, name) {
     peer.dc.onopen = () => scheduleAutoMeasure(peer); // mede o upload para este amigo
   } catch (e) { console.warn('canal de dados:', e.message); }
   peer.camStream = new MediaStream();   // câmera recebida deste amigo
+  if (from) for (const k of PEER_KEEP) if (from[k] !== undefined) peer[k] = from[k];
   peer.videoTracks = new Map();         // id do stream -> trilha de vídeo recebida
   setCodec(peer, state.share && state.share.direct ? directCodecMode(state.share.codec) : s.codec);
   // transform ligado desde o início (antes de negociar); fica em "deixa passar" até o modo nativo
@@ -1366,7 +1509,7 @@ function createPeer(id, name) {
   };
   pc.onicecandidate = ({ candidate }) => {
     if (candidate && !isIPv6Candidate(candidate) && !(peer.routeUse === 'net' && isVpnCandidate(candidate))) {
-      sendRelay(id, { kind: 'ice', candidate: demoteVpnCandidate(candidate.toJSON()) });
+      if (state.peers.get(peer.id) === peer) sendRelay(peer.id, { kind: 'ice', candidate: demoteVpnCandidate(candidate.toJSON()), e: peer.epoch });
     }
   };
   pc.ontrack = (e) => {
@@ -1387,7 +1530,7 @@ function createPeer(id, name) {
     clearTimeout(peer.downTimer);
     if (pc.connectionState === 'disconnected' && !peer.polite) {
       peer.downTimer = setTimeout(() => {
-        if (state.peers.get(id) !== peer || pc.connectionState !== 'disconnected') return;
+        if (state.peers.get(peer.id) !== peer || pc.connectionState !== 'disconnected') return;
         console.warn(`conexão com ${peer.name} caiu: reiniciando`);
         try { pc.restartIce(); } catch (e) { console.warn('reiniciar ICE', e); }
       }, 6000);
@@ -1407,6 +1550,7 @@ function createPeer(id, name) {
   applySendParams(peer);
   sendState(id);
   sendPhoto(id);
+  if (peer.sfuIn) sendRelay(id, { kind: 'sfu-pull', on: true }); // continuo recebendo a tela dele pelo servidor
   render();
 }
 
@@ -1458,9 +1602,17 @@ async function negotiate(peer) {
     if (pc.signalingState !== 'stable') { peer.pendingNegotiation = true; return; }
     offer.sdp = window.Sdp.munge(offer.sdp, rateOpts(peer));
     await pc.setLocalDescription(offer);
-    sendRelay(peer.id, { kind: 'sdp', description: outDesc(peer, pc.localDescription) });
+    const d = pc.localDescription;
+    if (!d || d.type !== 'offer') return; // uma oferta dele chegou no meio e desfez a minha (o navegador pede outra)
+    peer.offerN = (peer.offerN || 0) + 1;
+    peer.offerAt = Date.now();
+    peer.offerTries = 0;
+    sendDesc(peer, d, { n: peer.offerN });
   } catch (e) {
-    console.error('negotiate', e);
+    if (pc.signalingState === 'closed') return; // a conexão foi refeita (ou ele saiu) enquanto a oferta era feita
+    // (uma oferta dele chegou enquanto a minha era feita: normal, a minha sai depois)
+    if (/wrong state/i.test(String(e && e.message))) console.log(`negociação com ${peer.name}: a dele chegou antes`);
+    else console.error('negotiate', e);
     if (peerDesynced(peer, e)) return;
     peer.pendingNegotiation = true;
   } finally {
@@ -1474,8 +1626,18 @@ async function negotiate(peer) {
   }
 }
 
-async function handleDescription(peer, description) {
+async function handleDescription(peer, description, tag = {}) {
   const pc = peer.pc;
+  if (pc.signalingState === 'closed') return; // a conexão foi refeita com esta mensagem na fila
+  if (description.type === 'answer') {
+    // resposta repetida, ou de uma oferta que já foi desfeita
+    if (pc.signalingState !== 'have-local-offer' || (tag.re != null && tag.re !== peer.offerN)) return;
+  } else if (tag.n != null && tag.n === peer.gotN && peer.myAnswer) {
+    // a mesma oferta de novo: a minha resposta se perdeu no caminho. Manda a mesma resposta (com os candidatos de agora)
+    const cur = pc.currentLocalDescription;
+    sendDesc(peer, cur && cur.type === 'answer' ? cur : peer.myAnswer, { re: tag.n });
+    return;
+  }
   try {
     // padrão "perfect negotiation" completo: uma resposta sendo aplicada não conta como colisão
     const readyForOffer = !peer.makingOffer && (pc.signalingState === 'stable' || peer.settingAnswer);
@@ -1500,9 +1662,12 @@ async function handleDescription(peer, description) {
       const answer = await pc.createAnswer();
       answer.sdp = window.Sdp.munge(answer.sdp, rateOpts(peer));
       await pc.setLocalDescription(answer);
-      sendRelay(peer.id, { kind: 'sdp', description: outDesc(peer, pc.localDescription) });
+      peer.gotN = tag.n;
+      peer.myAnswer = pc.currentLocalDescription || pc.localDescription;
+      sendDesc(peer, peer.myAnswer, { re: tag.n });
     }
   } catch (e) {
+    if (pc.signalingState === 'closed') return;
     console.error('sdp', e);
     peerDesynced(peer, e);
   }
@@ -1560,7 +1725,7 @@ async function handleCandidate(peer, candidate) {
   try {
     await peer.pc.addIceCandidate(demoteVpnCandidate(candidate));
   } catch (e) {
-    if (!peer.ignoreOffer) console.warn('ice', e);
+    if (!peer.ignoreOffer && peer.pc.signalingState !== 'closed') console.warn('ice', e);
   }
 }
 
@@ -1694,7 +1859,7 @@ function newWatch(now = Date.now()) {
       peer.newStep = 1;
       console.warn(`conexão com ${peer.name} não começou em 20 s: negociando de novo`);
       try { peer.pc.restartIce(); } catch {}
-      negotiate(peer);
+      if (!resendOffer(peer, 'a conexão não começou')) negotiate(peer);
     } else if (peer.newStep < 2 && t >= 45000 && (newRebuilds.get(peer.name) || 0) < 2) {
       const name = peer.name;
       if (rebuildPeer(peer.id, true)) {
@@ -2076,31 +2241,38 @@ function sendKeyFrame(peer) {
 
 // Refaz a conexão com um amigo do zero (os dois lados). tell = fui eu que pedi.
 const rebuiltAt = new Map(); // nome -> quando pedi por último
-function rebuildPeer(id, tell) {
+function rebuildPeer(id, tell, epoch) {
   const peer = state.peers.get(id);
-  if (!peer) return false;
+  if (!peer || peer.parked) return false;
+  const next = epoch != null ? epoch : (peer.epoch || 0) + 1; // o número da conexão nova (ver epochPeer)
   if (tell) {
     const last = rebuiltAt.get(peer.name) || 0;
     if (Date.now() - last < 45000) return false;
     rebuiltAt.set(peer.name, Date.now());
-    sendRelay(id, { kind: 'rebuild' }); // chega antes da oferta da conexão nova (mesma fila)
+    sendRelay(id, { kind: 'rebuild', e: next }); // chega antes da oferta da conexão nova (mesma fila)
   }
   console.warn(`refazendo a conexão com ${peer.name}${tell ? '' : ' (pedido dele)'}`);
-  const name = peer.name;
-  removePeer(id);
-  createPeer(id, name);
+  retirePeer(peer, true);
+  createPeer(id, peer.name, { from: peer, epoch: next });
   return true;
+}
+// fecha a conexão com um amigo sem mexer na tela dele aqui (ela passa para a conexão nova: PEER_KEEP)
+function retirePeer(peer, keepSfu) {
+  clearTimeout(peer.downTimer);
+  clearTimeout(peer.desyncTimer);
+  clearTimeout(peer.unstickTimer);
+  if (!keepSfu && peer.sfuIn) { window.Sfu.unpull(peer.sfuIn.key, peer.sfuIn.pull).catch(() => {}); peer.sfuIn = null; }
+  closeMenus();
+  peer.pc.close();
+  window.NativeVideo.remove(peer.id);
 }
 setInterval(() => { sfuStallWatch().catch(() => {}); }, 2000);
 
 function removePeer(id) {
   const peer = state.peers.get(id);
   if (!peer) return;
-  if (peer.sfuIn) { window.Sfu.unpull(peer.sfuIn.key, peer.sfuIn.pull).catch(() => {}); peer.sfuIn = null; }
   if (histOpen === id) closeHistory();
-  closeMenus();
-  peer.pc.close();
-  window.NativeVideo.remove(id);
+  retirePeer(peer, false);
   closeOverlay(id);
   window.Clips.stop(id);
   if (window.Clips.isRecording(id)) toggleRecording(id); // saiu da sala: salva o que foi gravado
@@ -2450,16 +2622,26 @@ async function outboundBytes(peer) {
   return b;
 }
 async function autoMeasure(peer) {
-  if (!state.peers.has(peer.id) || !peer.dc || peer.dc.readyState !== 'open') return;
+  if (state.peers.get(peer.id) !== peer || !peer.dc || peer.dc.readyState !== 'open') return;
   if (peer.mobile) return; // celular (só assiste): a medição gastaria o plano de dados dele à toa
   // "Testar conexão" rodando: usa o mesmo canal; tenta de novo depois
   if (state.netTesting) { setTimeout(() => scheduleAutoMeasure(peer), 15000); return; }
   const prev = autoMeasured.get(peer.name);
-  if (prev && Date.now() - prev.at < 30 * 60 * 1000) { peer.upMbps = prev.up; updateAutoBudget(); return; }
+  if (prev && prev.up && Date.now() - prev.at < 30 * 60 * 1000) { peer.upMbps = prev.up; updateAutoBudget(); return; }
+  // não respondeu agora há pouco: a rede dele já está apertada, e cada conexão refeita mandava mais 4 s de dados nela
+  if (prev && !prev.up && Date.now() - prev.at < 10 * 60 * 1000) return;
+  // no meio de um jogo: a medição enche o upload por uns segundos e o ping do jogo sobe; mede quando ele sair do jogo
+  if (state.gaming) { setTimeout(() => { if (state.peers.get(peer.id) === peer) scheduleAutoMeasure(peer); }, 60000); return; }
   state.autoMeasuring = true;
+  let best = 0;
+  const keep = () => {
+    peer.upMbps = Math.round((best / 1e6) * 10) / 10;
+    autoMeasured.set(peer.name, { up: peer.upMbps, at: Date.now() });
+    console.log(`upload medido até ${peer.name}: ${peer.upMbps} Mb/s`);
+    updateAutoBudget();
+  };
   try {
     // duas medidas curtas; vale a maior (a 1ª às vezes pega a conexão ainda acelerando)
-    let best = 0;
     for (let i = 0; i < 2; i++) {
       const before = await outboundBytes(peer);
       const t0 = performance.now();
@@ -2472,13 +2654,11 @@ async function autoMeasure(peer) {
       if (up) best = Math.max(best, up + media);
       if (!state.peers.has(peer.id)) return;
     }
-    if (!best) return;
-    peer.upMbps = Math.round((best / 1e6) * 10) / 10;
-    autoMeasured.set(peer.name, { up: peer.upMbps, at: Date.now() });
-    console.log(`upload medido até ${peer.name}: ${peer.upMbps} Mb/s`);
-    updateAutoBudget();
+    if (best) keep();
   } catch (e) {
+    if (best && state.peers.get(peer.id) === peer) { keep(); return; } // a 1ª deu certo: vale ela
     console.warn(`medição automática com ${peer.name}: ${e.message}`);
+    if (/sem resposta/.test(e.message)) autoMeasured.set(peer.name, { up: 0, at: Date.now() });
   } finally {
     state.autoMeasuring = false;
   }
@@ -2941,12 +3121,16 @@ async function startShareInner(overrides) {
   const direct = settings.engine === 'native-direct';
   // placa de captura: é uma câmera para o Windows, só o Chromium abre (a captura nativa é de tela)
   const card = src.type === 'device';
-  let stream, video, preview, nativeInfo = null;
+  // a captura de antes já foi solta? (a nativa, sempre: o helper só tem um encoder; a mesma placa de captura também). Se
+  // não foi e a nova não abrir, a transmissão que estava no ar continua
+  const sameCard = !!(card && old && !old.native && old.source && old.source.deviceId === src.deviceId);
+  const oldGone = !!(old && (old.native || sameCard));
+  let stream, video, preview, nativeInfo = null, noMonitor = false;
   // o que este início chegou a pedir ao helper (input: a entrada de som aberta pelo Chromium)
   const tried = { native: false, audio: false, input: null };
   if (card) {
     // trocar para a mesma placa: solta a imagem de antes primeiro (aberta duas vezes ela ficaria no formato da primeira)
-    if (old && !old.native && old.source && old.source.deviceId === src.deviceId) old.stream.getVideoTracks().forEach((t) => t.stop());
+    if (sameCard) old.stream.getVideoTracks().forEach((t) => t.stop());
   } else if (settings.engine.startsWith('native') && state.nativeStuck) {
     toast(`A placa de vídeo travou na captura nativa (${state.nativeStuck}). Usando a captura do Chromium até reiniciar o app.`, 'error');
   } else if (settings.engine.startsWith('native') && (await window.native.audioAvailable())) {
@@ -2997,16 +3181,24 @@ async function startShareInner(overrides) {
       }
     } catch (e) {
       if (/placa de vídeo travou/.test(e.message)) state.nativeStuck = e.message.slice(0, 160);
-      if (gen === shareGen) toast(`Captura nativa falhou (${e.message})${src.crop ? '' : '. Usando a captura do Chromium'}.`, 'error');
+      noMonitor = /não está mais ligado/.test(e.message);
+      if (gen === shareGen && !noMonitor) toast(`Captura nativa falhou (${e.message})${src.crop ? '' : '. Usando a captura do Chromium'}.`, 'error');
     }
   }
   if (gen !== shareGen) { await cancelStart(tried, stream); return; }
+  // O monitor escolhido foi desligado: não passa a mostrar outro no lugar sem a pessoa saber (a do Chromium faria isso)
+  if (!video && noMonitor) {
+    toast('O monitor que você estava transmitindo não está mais ligado. A transmissão parou: escolha a tela de novo.', 'error');
+    $('#btn-start-share').disabled = false;
+    if (state.share && oldGone) await stopShare();
+    return;
+  }
   // Só uma ÁREA da tela foi escolhida e a captura nativa não está funcionando: a do Chromium só sabe
   // capturar a tela INTEIRA, e era isso que ia para os amigos (ainda com o nome "(área)").
   if (!video && src.crop) {
     toast('Não deu para transmitir só a área escolhida (a captura nativa não está funcionando agora). Nada foi transmitido: tente de novo ou escolha a tela inteira.', 'error');
     $('#btn-start-share').disabled = false;
-    if (state.share) await stopShare(); // a captura anterior já foi parada
+    if (state.share && oldGone) await stopShare(); // a captura anterior já foi parada
     return;
   }
   if (!video) {
@@ -3032,7 +3224,7 @@ async function startShareInner(overrides) {
       toast(card ? `Não deu para abrir a placa de captura: ${cardError(e)}.` : `Não foi possível capturar: ${e.message}`, 'error');
       $('#btn-start-share').disabled = false;
       // a captura anterior já foi parada: não deixa um "ao vivo" com imagem congelada
-      if (state.share) await stopShare();
+      if (state.share && oldGone) await stopShare();
       return;
     }
     video = stream.getVideoTracks()[0];
@@ -3050,12 +3242,7 @@ async function startShareInner(overrides) {
         audio = tried.input = await openAudioInput(settings.audio.slice(3));
       } else {
         tried.audio = true;
-        const [mode, pid, device] = settings.audio.startsWith('app:')
-          ? ['app', Number(settings.audio.slice(4)), undefined]
-          : settings.audio.startsWith('dev:') ? ['device', 0, settings.audio.slice(4)]
-          : ['all-except', 0, undefined];
-        audio = await window.HelperAudio.start(mode, pid, device, window.SoundBlock.exes());
-        sendStoredGains(); // volumes do mixer guardados
+        audio = await startHelperAudio(settings.audio);
       }
     } catch (e) {
       const msg = audioIn ? `a entrada de som não abriu (${cardError(e)})` : e.message;
@@ -3149,12 +3336,16 @@ function dcSend(peer, obj) {
   peer.dc.send(JSON.stringify(obj));
 }
 function dcWait(peer, key, ms) {
-  return new Promise((resolve, reject) => {
+  const p = new Promise((resolve, reject) => {
     const k = `${peer.id}:${key}`;
     const step = { pong: 'ping', 'st-res': 'seu envio', 'st-in': 'envio dele' }[key] || key;
-    const timer = setTimeout(() => { stWait.delete(k); reject(new Error(`sem resposta no teste de ${step} (rede muito ocupada? tente de novo)`)); }, ms);
-    stWait.set(k, (v) => { clearTimeout(timer); stWait.delete(k); resolve(v); });
+    // (só apaga a própria espera: a que ficou para trás de uma medição que falhou apagava a da medição seguinte)
+    const timer = setTimeout(() => { if (stWait.get(k) === done) stWait.delete(k); reject(new Error(`sem resposta no teste de ${step} (rede muito ocupada? tente de novo)`)); }, ms);
+    const done = (v) => { clearTimeout(timer); if (stWait.get(k) === done) stWait.delete(k); resolve(v); };
+    stWait.set(k, done);
   });
+  p.catch(() => {}); // se o canal fechar antes de alguém esperar por ela, não vira erro solto no registro
+  return p;
 }
 function dcResolve(peer, key, v) { const f = stWait.get(`${peer.id}:${key}`); if (f) f(v); }
 
@@ -3165,11 +3356,12 @@ async function stBlast(peer, ms = ST_MS) {
   // fila curta: com até 8 MB parados na fila, num Radmin com ~5 Mb/s livres as respostas (pong,
   // fim do teste) ficavam presas atrás dela por mais de 12 s e o teste dava "sem resposta".
   // Com fila pequena, o que sai é o que a rede de fato entrega.
-  dc.bufferedAmountLowThreshold = 256 << 10;
+  // (a resposta também espera essa fila: com 1 MB, quem recebe menos de ~0,8 Mb/s nunca respondia a tempo)
+  dc.bufferedAmountLowThreshold = 128 << 10;
   dcSend(peer, { t: 'st-go' });
   const end = performance.now() + ms;
   while (performance.now() < end && dc.readyState === 'open') {
-    if (dc.bufferedAmount > (1 << 20)) {
+    if (dc.bufferedAmount > (512 << 10)) {
       // espera a fila baixar (evento) ou no máximo 10 ms (o evento não vem se ela já baixou)
       await new Promise((r) => {
         const done = () => { dc.removeEventListener('bufferedamountlow', done); clearTimeout(t); r(); };
@@ -3430,7 +3622,11 @@ async function adaptNativeBitrate() {
     }
     const w = ns[peer.id]; // amigo cujo envio ficou para trás (quadros descartados à espera de keyframe)
     // na versão leve: não entra na decisão da cheia; a estimativa dele decide o bitrate da leve
-    if (peer.sendLayer === 1) { if (m.bwe > 0 && m.fresh) lightBwe = Math.min(lightBwe, m.bwe); continue; }
+    if (peer.sendLayer === 1) {
+      if (m.bwe > 0 && m.fresh) lightBwe = Math.min(lightBwe, m.bwe);
+      lightBwe = Math.min(lightBwe, lightLimit(share, peer, n, m, rx, now));
+      continue;
+    }
     paths.push({ peer, name: peer.name, n, stale: !m.fresh,
       s: { loss: m.loss, rtt: m.rtt, bwe: m.bwe, pace: m.pace, bweFloor: peer.sdpFloor || 0, flush: (w && w.active && w.flush) || 0, vpn: peer.routePath === 'vpn', rx } });
   }
@@ -3487,12 +3683,34 @@ async function adaptNativeBitrate() {
 }
 setInterval(() => { adaptNativeBitrate().catch((e) => console.warn('bitrate da direta', e)); }, 1000);
 
-// bitrate da versão leve: 85% da pior estimativa de banda entre quem está nela (entre 500 kb/s e o teto), mudando no
+// A estimativa do WebRTC tem um piso combinado (de 1,8 Mb/s para cima), então sozinha nunca baixa a leve: quem foi para
+// ela por ter a rede fraca continuava travando. Aqui contam também a perda, o atraso e o que o amigo diz que recebe:
+// com a ida cheia, 70% do que está indo (no mínimo 400 kb/s); 8 s sem problema, volta aos poucos.
+function lightLimit(share, peer, n, m, rx, now) {
+  const top = lightKbps(share.codec || 'h264');
+  if (!share.lightKbps || !m.fresh) return peer.lightMax ? peer.lightMax / 0.85 : Infinity;
+  const st = n.lst || (n.lst = window.NetCtl.newPath());
+  const level = window.NetCtl.classify(st, { loss: m.loss, rtt: m.rtt, bwe: m.bwe, pace: m.pace, bweFloor: peer.sdpFloor || 0, flush: 0, vpn: peer.routePath === 'vpn', rx }, share.lightKbps, now);
+  if (level !== 'ok') {
+    if ((level === 'cong' || level === 'severe') && now - (peer.lightCutAt || 0) > 3000) {
+      peer.lightMax = Math.max(400, Math.min(peer.lightMax || top, share.lightKbps) * 0.7);
+      peer.lightCutAt = now;
+    }
+    peer.lightBadAt = now;
+  } else if (peer.lightMax && now - (peer.lightBadAt || 0) > 8000) {
+    peer.lightBadAt = now - 5000; // o próximo degrau em 3 s
+    peer.lightMax *= 1.2;
+    if (peer.lightMax >= top) peer.lightMax = 0;
+  }
+  return peer.lightMax ? peer.lightMax / 0.85 : Infinity;
+}
+
+// bitrate da versão leve: 85% da pior estimativa de banda entre quem está nela (entre 400 kb/s e o teto), mudando no
 // máximo a cada 3 s e só quando a diferença passa de 15%
 function lightBitrate(share, bwe) {
   if (!share.videoLight || !share.lightKbps || share.lightState === 'off' || share.lightState === 'starting') return;
   const top = lightKbps(share.codec || 'h264');
-  const want = isFinite(bwe) ? Math.round(Math.max(500, Math.min(top, bwe * 0.85))) : top;
+  const want = isFinite(bwe) ? Math.round(Math.max(400, Math.min(top, bwe * 0.85))) : top;
   const now = performance.now();
   if (Math.abs(want - share.lightKbps) / share.lightKbps < 0.15 || now - (share.lightAt || 0) < 3000) return;
   share.lightKbps = want;
@@ -3552,10 +3770,20 @@ function smartEnabled(share) { return localStorage.getItem('smartRes') !== '0' &
 function smartDown(h) { return SMART_STEPS.find((x) => x < h - 8) || h; }
 function smartUp(h, top) { const up = [...SMART_STEPS].reverse().find((x) => x > h + 8); return up && up < top - 8 ? up : top; }
 // decide o degrau: 'down' / 'up' / null (conta segundos seguidos antes de trocar)
-function smartStep(st, cur, top, kbps, fps, codec, downSecs, upSecs) {
-  if (cur > 540 && kbps < smartNeedKbps(cur, fps, codec) * 0.75) { st.high = 0; if (++st.low >= downSecs) { st.low = 0; return 'down'; } return null; }
+//  cap  = o máximo que este bitrate pode chegar (qualidade escolhida, upload, servidor de vídeo). Se ele fica um pouco
+//         abaixo do que o degrau de cima pede (1080p60 em H.264 pelo servidor: pede 8,1 e o teto é 8,0 Mb/s), a subida
+//         nunca acontecia: um aperto de 10 s deixava a imagem menor até o fim da transmissão. Encostar no teto basta.
+//  busy = estou mesmo mandando perto disso? Com a tela parada (área de trabalho, menu, chat) quase nada sai, a
+//         estimativa de banda do WebRTC cai sozinha, e a resolução descia como se a rede estivesse ruim.
+function smartStep(st, cur, top, kbps, fps, codec, downSecs, upSecs, { cap = Infinity, busy = true } = {}) {
+  if (cur > 540 && kbps < smartNeedKbps(cur, fps, codec) * 0.75) {
+    st.high = 0;
+    if (busy && ++st.low >= downSecs) { st.low = 0; return 'down'; }
+    return null;
+  }
   st.low = Math.max(0, st.low - 1);
-  if (cur < top - 8 && performance.now() > (st.upBlock || 0) && kbps >= smartNeedKbps(smartUp(cur, top), fps, codec)) {
+  const need = cur < top - 8 ? smartNeedKbps(smartUp(cur, top), fps, codec) : Infinity;
+  if (cur < top - 8 && performance.now() > (st.upBlock || 0) && kbps >= (cap >= need * 0.8 ? Math.min(need, cap * 0.95) : need)) {
     if (++st.high >= upSecs) { st.high = 0; return 'up'; }
   } else st.high = Math.max(0, st.high - 2);
   return null;
@@ -3590,9 +3818,13 @@ async function smartResAdaptive() {
     if (c && c.mimeType) codec = c.mimeType.split('/')[1].toLowerCase();
     const base = Math.min(top, peer.theyWantH || top);
     const cur = Math.min(base, peer.smartH || base);
-    const kbps = window.__smartKbps || Math.min(avail, perPeerMbps(share.settings.bitrate, peer) * 1000); // (__smartKbps: teste automático)
+    const cap = perPeerMbps(share.settings.bitrate, peer) * 1000;
+    const kbps = window.__smartKbps || Math.min(avail, cap); // (__smartKbps: teste automático)
     const st = peer.smartSt || (peer.smartSt = { low: 0, high: 0 });
-    const dir = smartStep(st, cur, base, kbps, fps, codec, 4, 10);
+    const tNow = performance.now(), sent = out.bytesSent || 0;
+    const busy = !!window.__smartKbps || !st.tx || sent < st.tx.b || ((sent - st.tx.b) * 8) / Math.max(1, tNow - st.tx.t) > kbps * 0.6;
+    st.tx = { t: tNow, b: sent };
+    const dir = smartStep(st, cur, base, kbps, fps, codec, 4, 10, { cap, busy });
     if (!dir) continue;
     const next = dir === 'down' ? smartDown(cur) : smartUp(cur, base);
     peer.smartH = next >= base ? 0 : next;
@@ -3612,7 +3844,11 @@ async function smartResDirect() {
   const top = share.fullH || share.height;
   const cur = share.height;
   if (!top || !cur) return;
-  const dir = smartStep(smartDirect, cur, top, state.nativeKbps, Number(share.settings.fps), share.codec, 10, 30);
+  const viaSfu = !!share.sfu && [...state.peers.values()].some((p) => p.sfuPulling);
+  const cap = Math.min(perPeerMbps(share.settings.bitrate) * 1000, viaSfu ? sfuKbps(share.settings) : Infinity); // (o mesmo teto do adaptNativeBitrate)
+  const ns = state.nativeStats;
+  const busy = !ns || !(ns.kbps >= 0) || ns.kbps > state.nativeKbps * 0.6;
+  const dir = smartStep(smartDirect, cur, top, state.nativeKbps, Number(share.settings.fps), share.codec, 10, 30, { cap, busy });
   if (!dir) return;
   const next = dir === 'down' ? smartDown(cur) : smartUp(cur, top);
   smartAfter(smartDirect, dir, 60000); // aqui cada troca reinicia a captura
@@ -3940,6 +4176,7 @@ function setPen(tile, id, on) {
   tile.el.classList.toggle('pen-on', on);
   if (tile.penBtn) tile.penBtn.classList.toggle('active', on);
   if (on && !tile.penTools) {
+    tile.onId.push((n) => { id = n; });
     const tools = document.createElement('div');
     tools.className = 'pen-tools';
     const label = document.createElement('span');
@@ -3961,6 +4198,7 @@ function setPen(tile, id, on) {
 
 // liga a caneta numa tela: desenha com o botão esquerdo, manda os traços em lotes (~20/s)
 function attachPen(tile, id) {
+  tile.onId.push((n) => { id = n; });
   let drawing = false, last = null, batch = [], flushTimer = null;
   const pos = (e) => {
     const b = videoBox(tile);
@@ -4100,6 +4338,7 @@ function paintEmote(b) {
 
 // liga reações e laser numa tela (de um amigo ou a sua)
 function attachInteractions(tile, id) {
+  tile.onId.push((n) => { id = n; });
   const bar = document.createElement('div');
   bar.className = 'react-bar';
   for (const emoji of ['😂', '🔥', '👍', '😮', '💀', '❤️']) {
@@ -4194,6 +4433,7 @@ function tileName(id) { return id === 'me' ? state.myName : (state.peers.get(id)
 
 async function toggleReplay(id) {
   const tile = id === 'me' ? meTile : (state.peers.get(id) || {}).tile;
+  const now = () => (id !== 'me' && tile ? tile.el.dataset.id : id); // o número do amigo muda se a sala reiniciar
   let on;
   if (window.Clips.isOn(id)) {
     on = window.Clips.toggle(id); // desliga
@@ -4203,12 +4443,12 @@ async function toggleReplay(id) {
       // câmera do amigo entra no clipe na posição em que ela está na tela
       compose: () => (tile && !tile.camBox.classList.contains('hidden')) ? { video: tile.camVideo, pos: camPos(tile) } : null,
       // a trilha desta tela pode trocar com o replay ligado (ver Clips): sempre a atual
-      source: () => tileStream(id),
+      source: () => tileStream(now()),
     };
     // áudio do PC inteiro (Discord, jogo...) misturado com o som da transmissão
     if (localStorage.getItem('clipSys') !== '0' && (await window.native.audioAvailable())) {
       try {
-        const mix = await window.ClipAudio.mixFor(() => tileStream(id));
+        const mix = await window.ClipAudio.mixFor(() => tileStream(now()));
         opts.audioTrack = mix.track;
         opts.release = mix.release;
       } catch (e) { console.warn('áudio do PC no clipe', e); }
@@ -4231,6 +4471,7 @@ async function saveClip(id) {
     const r = await window.Clips.save(id);
     if (!r) { toast('Ainda não há imagem suficiente para o clipe. Espere alguns segundos.', 'error'); return; }
     window.Relatos.did('clipe');
+    if (gameDrawing()) Sfx.play('salvo'); // jogando, a pasta não abre: este som é a confirmação
     toast(`Clipe de ${Math.round(r.seconds)} s salvo em Vídeos\\Tela Amigos.`);
   } catch (e) {
     toast(`Não consegui salvar o clipe: ${e.message}`, 'error');
@@ -4360,21 +4601,30 @@ async function toggleRecording(id) {
   if (window.Clips.isRecording(id)) {
     const r = await window.Clips.stopRecording(id).catch((e) => { toast(`Falha ao salvar a gravação: ${e.message}`, 'error'); return null; });
     if (tile) { tile.el.classList.remove('recording'); tile.recBadge && tile.recBadge.remove(); tile.recBadge = null; }
+    if (r && gameDrawing()) Sfx.play('salvo');
     if (r) toast(`Gravação salva (${fmtDuration(r.seconds)}, ${fmtSize(r.bytes)}) em Vídeos\\Tela Amigos.`);
     else toast('A gravação terminou sem imagem (nada foi salvo).', 'error');
     if (id === 'me') updatePreview();
     return;
   }
+  const now = () => (id !== 'me' && tile ? tile.el.dataset.id : id); // o número do amigo muda se a sala reiniciar
   const stream = tileStream(id);
   if (!stream || !stream.getVideoTracks().length) { toast('Essa tela não está transmitindo nada para gravar.', 'error'); return; }
   window.Relatos.did('gravacao');
   const opts = {
     compose: () => (tile && !tile.camBox.classList.contains('hidden')) ? { video: tile.camVideo, pos: camPos(tile) } : null,
-    source: () => tileStream(id), // a trilha pode trocar no meio da gravação: sempre a atual
+    source: () => tileStream(now()), // a trilha pode trocar no meio da gravação: sempre a atual
+    // o codificador ou o som parou no meio: salva o que gravou e avisa (antes o "● REC" seguia contando sem gravar nada)
+    onDead: (why) => {
+      const rid = now();
+      if (!window.Clips.isRecording(rid)) return;
+      toast(`A gravação da tela de ${tileName(rid)} parou sozinha (${why}). O que foi gravado até aqui foi salvo.`, 'error');
+      toggleRecording(rid);
+    },
   };
   if (localStorage.getItem('clipSys') !== '0' && (await window.native.audioAvailable())) {
     try {
-      const mix = await window.ClipAudio.mixFor(() => tileStream(id));
+      const mix = await window.ClipAudio.mixFor(() => tileStream(now()));
       opts.audioTrack = mix.track;
       opts.release = mix.release;
     } catch (e) { console.warn('áudio do PC na gravação', e); }
@@ -4460,6 +4710,9 @@ function closeOverlay(id) {
 //  - quem assiste: calcula a qualidade de cada tela (verde/amarelo/vermelho + motivo)
 state.lightMode = false;
 let cpuStrikes = 0, cpuSeenAt = 0;
+// Quanto tempo sem aperto até sair do modo leve. Se voltar a apertar logo depois de sair, espera o dobro (até 5 min) e
+// não avisa de novo: era o próprio modo leve que aliviava o PC, e ele ficava ligando e desligando a cada 25 s.
+let lightHold = 20000, lightOffAt = 0;
 async function healthLoop() {
   if (state.share && state.peers.size) { try { await healthSender(state.share); } catch {} }
   await healthViewer();
@@ -4539,15 +4792,18 @@ async function healthSender(sh) {
       switchToDirect(cpuWhy.join('; '));
     } else if (!state.lightMode && cpuStrikes >= 2) {
       state.lightMode = true;
+      const again = lightOffAt && now - lightOffAt < 60000;
+      lightHold = again ? Math.min(300000, lightHold * 2) : 20000;
       console.warn(`PC no limite (${cpuWhy.join('; ')}): ${sh.direct ? 'só o aviso' : 'modo leve ligado'}`);
       // (na "Nativa direta" não há o que reduzir por amigo: a placa manda os quadros que consegue)
-      toast(sh.direct
+      if (!again) toast(sh.direct
         ? 'Seu PC está no limite (jogo pesado): a transmissão sai com os quadros que a placa consegue. Limitar o FPS do jogo um pouco abaixo da taxa do monitor costuma resolver.'
         : 'Seu PC está no limite: modo leve ligado (30 fps, até 720p) para não travar.');
       for (const peer of state.peers.values()) applySendParams(peer);
-    } else if (state.lightMode && now - cpuSeenAt > 20000) {
+    } else if (state.lightMode && now - cpuSeenAt > lightHold) {
       state.lightMode = false;
-      toast(sh.direct ? 'Seu PC voltou a dar conta da transmissão.' : 'Modo leve desligado: qualidade normal de volta.');
+      lightOffAt = now;
+      if (lightHold <= 20000) toast(sh.direct ? 'Seu PC voltou a dar conta da transmissão.' : 'Modo leve desligado: qualidade normal de volta.');
       for (const peer of state.peers.values()) applySendParams(peer);
     }
     // a causa certa para o indicador dos amigos: PC no limite, captura abaixo do alvo, jogando
@@ -4672,7 +4928,7 @@ async function healthViewer() {
       });
       const vc = v && v.codecId && vRep ? vRep.get(v.codecId) : null;
       if (vc && vc.mimeType) vCodec = vc.mimeType.split('/')[1] || '';
-      (await peer.pc.getStats()).forEach((r) => {
+      reports[0].forEach((r) => {
         if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') rtt = r.currentRoundTripTime;
       });
     } catch { continue; }
@@ -4681,11 +4937,12 @@ async function healthViewer() {
     const pq = shownVideo.getVideoPlaybackQuality ? shownVideo.getVideoPlaybackQuality() : null;
     const prev = peer.qprev;
     peer.qprev = {
-      t: performance.now(), lost: v.packetsLost || 0, recv: v.packetsReceived || 0, fz: v.freezeCount || 0,
+      src: v.trackIdentifier || v.id, t: performance.now(), lost: v.packetsLost || 0, recv: v.packetsReceived || 0, fz: v.freezeCount || 0,
       fRecv: v.framesReceived || 0, fDec: v.framesDecoded || 0, decT: v.totalDecodeTime || 0,
       shown: pq ? pq.totalVideoFrames : 0, pdrop: pq ? pq.droppedVideoFrames : 0, bytes: v.bytesReceived || 0,
     };
-    if (!prev) continue;
+    // (a imagem passou da conexão direta para o servidor de vídeo, ou de volta: são outros contadores)
+    if (!prev || prev.src !== peer.qprev.src) continue;
     const q = peer.qprev, dt = (q.t - prev.t) / 1000 || 2;
     const lostD = Math.max(0, q.lost - prev.lost), recvD = Math.max(0, q.recv - prev.recv);
     const loss = lostD + recvD ? lostD / (lostD + recvD) : 0;
@@ -4812,15 +5069,7 @@ function onHelperEvent(msg) {
   if ((msg.type === 'video-error' || msg.type === 'helper-exit') && state.share && state.share.native) {
     recoverShare(msg.type === 'video-error' ? msg.message : 'o auxiliar de captura fechou');
   } else if (msg.type === 'helper-exit' && state.share && state.share.audio && !state.share.audioIn) {
-    // Captura do Chromium com o som pelo auxiliar: o som acabou junto com ele. Antes ficava mudo sem
-    // aviso, e os amigos continuavam vendo o controle de volume como se houvesse som.
-    const sh = state.share;
-    sh.audio = null;
-    sh.audioWhy = 'o auxiliar de captura fechou';
-    window.HelperAudio.stop().catch(() => {});
-    toast('O som da transmissão parou (o auxiliar de captura fechou). Pare e transmita de novo para o som voltar.', 'error');
-    for (const peer of state.peers.values()) { applySendParams(peer); sendState(peer.id); }
-    sfuSync();
+    restartShareAudio(state.share);
   }
 }
 
@@ -4938,6 +5187,41 @@ async function switchToDirect(why = '') {
 // sozinho. Se cair 3 vezes em 1 minuto, passa para a captura do Chromium.
 const recoverTimes = [];
 let recovering = false;
+// o som da transmissão pelo auxiliar: "Todo o som do PC", "Só: <programa>" (app:pid) ou uma saída de som (dev:id)
+async function startHelperAudio(choice) {
+  const [mode, pid, device] = choice.startsWith('app:') ? ['app', Number(choice.slice(4)), undefined]
+    : choice.startsWith('dev:') ? ['device', 0, choice.slice(4)] : ['all-except', 0, undefined];
+  const track = await window.HelperAudio.start(mode, pid, device, window.SoundBlock.exes());
+  sendStoredGains(); // volumes do mixer guardados
+  return track;
+}
+// Captura do Chromium com o som pelo auxiliar, e o auxiliar caiu: ele abre de novo no próximo pedido, então religa o som
+// (uma vez por minuto). Antes a transmissão ficava muda até a pessoa parar e transmitir de novo.
+async function restartShareAudio(sh) {
+  const retry = Date.now() - (sh.audioRetryAt || 0) > 60000;
+  sh.audioRetryAt = Date.now();
+  sh.audio = null;
+  if (retry) {
+    try {
+      await new Promise((r) => setTimeout(r, 1000));
+      if (state.share !== sh) return;
+      const track = await startHelperAudio(sh.settings.audio);
+      if (state.share !== sh) { if (!state.share || !state.share.audio) window.HelperAudio.stop().catch(() => {}); return; }
+      sh.audio = track;
+      sh.audioWhy = '';
+      console.warn('som da transmissão: o auxiliar caiu e o som foi religado');
+    } catch (e) { console.warn('som da transmissão: não deu para religar depois da queda do auxiliar:', e.message); }
+  }
+  if (state.share !== sh) return;
+  if (!sh.audio) {
+    sh.audioWhy = 'o auxiliar de captura fechou';
+    window.HelperAudio.stop().catch(() => {});
+    toast('O som da transmissão parou (o auxiliar de captura fechou). Pare e transmita de novo para o som voltar.', 'error');
+  }
+  for (const peer of state.peers.values()) { applySendParams(peer); sendState(peer.id); }
+  sfuSync();
+}
+
 async function recoverShare(reason, forceChromium = false) {
   if (recovering || !state.share) return;
   recovering = true;
@@ -5156,7 +5440,11 @@ function shareStartWatch() {
   const ns = state.nativeStats;
   if (ns && ((ns.captureFps || 0) > 0 || (ns.fps || 0) > 0)) { sh.firstFrameOk = true; return; }
   if (Date.now() - sh.watchT0 < 10000) return;
-  sh.firstFrameOk = true; // uma vez por transmissão
+  // Conta de novo depois de cada tentativa: o mesmo método, o outro e, na terceira, a captura do Chromium (captureFail).
+  // Era uma vez só, e desde que refazer a captura não troca mais a transmissão (1.0.74) parava na primeira tentativa:
+  // tela preta para sempre. Janela minimizada pode mesmo não mandar nada: para ela, uma tentativa.
+  sh.watchT0 = Date.now();
+  if (sh.source && sh.source.type === 'window') sh.firstFrameOk = true;
   captureFail('a captura não mandou nenhuma imagem');
 }
 setInterval(shareStartWatch, 1000);
@@ -5228,7 +5516,11 @@ function enterRoom() {
 }
 
 async function leaveRoom() {
+  if (state.leaving) return; // já está saindo (dois cliques, ou a sala fechou no meio)
   state.leaving = true;
+  try { await leaveRoomInner(); } finally { state.leaving = false; }
+}
+async function leaveRoomInner() {
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
   endReadyCheck(null);
@@ -5269,7 +5561,6 @@ async function leaveRoom() {
   state.order = [];
   state.hidden.clear();
   state.focusId = null;
-  state.leaving = false;
   $('#me-tile')?.remove();
   meTile = null;
   $('#room').classList.add('hidden');
@@ -5365,7 +5656,8 @@ function makeTile(id) {
   };
   video.addEventListener('loadedmetadata', paintSize);
   video.addEventListener('resize', paintSize);
-  const tile = { el, video, label, screen, stats: document.createElement('div') };
+  // onId: quem guardou o número do amigo e precisa saber quando ele muda (renamePeer)
+  const tile = { el, video, label, screen, stats: document.createElement('div'), onId: [(n) => { id = n; }] };
   tile.stats.className = 'tile-stats';
   // bolha da câmera (estilo streamer), aparece quando a pessoa transmite tela + câmera
   const ownerName = isMe ? state.myName : ((state.peers.get(id) || {}).name || id);
@@ -5574,7 +5866,7 @@ function attachZoom(tile) {
   badge.append(label, reset);
   el.appendChild(badge);
   const apply = () => {
-    const z = tile.zoom, W = el.clientWidth, H = el.clientHeight;
+    const z = tile.zoom, W = tile.screen.clientWidth || el.clientWidth, H = tile.screen.clientHeight || el.clientHeight; // (nos temas com moldura a tela é menor que o cartão)
     // limita pela IMAGEM (sem as faixas pretas): ela cobre a tela quando dá; senão fica centralizada
     const vw = v.videoWidth || 16, vh = v.videoHeight || 9;
     const k = Math.min(W / vw, H / vh), cw = vw * k, ch = vh * k, cl = (W - cw) / 2, ct = (H - ch) / 2;
@@ -5626,7 +5918,7 @@ function attachZoom(tile) {
   el.addEventListener('pointercancel', end);
   // arrastar não pode virar "clique" (trocaria o foco da tela)
   el.addEventListener('click', (e) => { if (tile.suppressClick) { tile.suppressClick = false; e.stopPropagation(); } }, true);
-  new ResizeObserver(() => { if (tile.zoom.s > 1) apply(); }).observe(el);
+  new ResizeObserver(() => { if (tile.zoom.s > 1) apply(); }).observe(tile.screen);
 }
 
 // nome da tela com avatar e bolinha "ao vivo" (só refaz se mudou)
@@ -6197,7 +6489,7 @@ function renderPeople() {
   };
   const meExtra = document.createElement('span');
   if (state.share) meExtra.appendChild(tag('ao vivo', 'live'));
-  if (state.share && state.hidden.has('me')) {
+  if (isSharing('me') && state.hidden.has('me')) {
     const b = document.createElement('button');
     b.className = 'tag-btn'; b.textContent = 'mostrar prévia';
     b.onclick = () => showTile('me');
@@ -6212,7 +6504,7 @@ function renderPeople() {
   for (const p of state.peers.values()) {
     const extra = document.createElement('span');
     if (p.sharing) extra.appendChild(tag('ao vivo', 'live'));
-    if (p.sharing && state.hidden.has(p.id)) {
+    if (isSharing(p.id) && state.hidden.has(p.id)) { // (só com a câmera também: ficava oculta sem ter como voltar)
       const b = document.createElement('button');
       b.className = 'tag-btn'; b.textContent = 'mostrar';
       b.onclick = () => showTile(p.id);
@@ -6225,6 +6517,7 @@ function renderPeople() {
     db.className = 'tag-btn person-diag';
     db.textContent = '🩺';
     db.title = `Diagnóstico de ${p.name}: pedir o diagnóstico ou testar a captura com jogo (chega na sua Área de Trabalho)`;
+    db.onpointerdown = (e) => e.stopPropagation(); // (senão o menu fechava aqui e o clique abria de novo: não dava para fechar)
     db.onclick = (e) => { e.stopPropagation(); openPersonDiagMenu(p, db); };
     extra.appendChild(db);
     const li = row(p.name, status, extra, undefined, p);
@@ -6677,7 +6970,8 @@ function histSummary(h) {
 function drawHistory() {
   const peer = state.peers.get(histOpen);
   if (!peer) { closeHistory(); return; }
-  const h = state.hist.get(peer.name) || [];
+  const all = state.hist.get(peer.name) || [];
+  const h = all.filter((p) => p.t >= all[all.length - 1].t - 600000); // (a tela ficou oculta um tempo: há pontos mais velhos)
   $('#hist-summary').textContent = histSummary(h);
   const c = $('#hist-canvas');
   const dpr = window.devicePixelRatio || 1;
@@ -6854,7 +7148,9 @@ async function collectStats() {
       if (l && r) route = `${l.address || '?'}→${r.address || '?'} ${r.candidateType}/${l.protocol}`;
     }
     peer.route = route;
-    const prev = peer.statsPrev || {};
+    let prev = peer.statsPrev || {};
+    const inSrc = inV ? inV.trackIdentifier || inV.id : null;
+    if (prev.inSrc !== inSrc) prev = { ...prev, inBytes: null, jbEmitted: null }; // outra trilha: outros contadores
     const dt = prev.t ? (now - prev.t) / 1000 : 0;
     // recebendo
     if (inV && peer.tile) {
@@ -6886,7 +7182,7 @@ async function collectStats() {
         if (outV.powerEfficientEncoder != null) out.hw = outV.powerEfficientEncoder;
       }
     }
-    peer.statsPrev = { t: now, inBytes: inV ? inV.bytesReceived : null, outBytes: outV ? outV.bytesSent : null, ...(peer.jb || {}) };
+    peer.statsPrev = { t: now, inSrc, inBytes: inV ? inV.bytesReceived : null, outBytes: outV ? outV.bytesSent : null, ...(peer.jb || {}) };
   }
   state.myOut = out;
   const routes = [...state.peers.values()].filter((p) => p.route).map((p) => `\nrota ${p.name}: ${p.route}`).join('');
@@ -7156,6 +7452,7 @@ function initRoomUi() {
       if (e.key === 'Escape') $('#share-modal').classList.add('hidden');
       return;
     }
+    if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return; // Ctrl+S, Ctrl+P... não são os atalhos da sala
     const k = e.key.toLowerCase();
     if (k === 'g') { state.layout = 'grid'; render(); }
     if (k === 'f') { state.layout = 'focus'; render(); }

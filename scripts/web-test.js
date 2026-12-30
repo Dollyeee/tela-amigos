@@ -200,7 +200,7 @@ const scriptA = (roomPort) => common + `
     onDiagPart = async (peer, m) => { diag[m.i] = m.data; diagN = m.n; if (diag.filter((x) => x != null).length === m.n) got = diag.join(''); };
     sendRelay(phone().id, { kind: 'diag-req' });
     await until(() => got, 20000, 'diagnóstico do celular (pela sala)');
-    if (!/^Tela Amigos no celular \\(web-1\\) — diagnóstico/.test(got) || !/amigo PC A: conexão=connected/.test(got)) throw new Error('diagnóstico estranho: ' + got.slice(0, 300));
+    if (!/^Tela Amigos no celular \\(web-\\d+\\) — diagnóstico/.test(got) || !/amigo PC A: conexão=connected/.test(got)) throw new Error('diagnóstico estranho: ' + got.slice(0, 300));
     log('diagnóstico pela sala ok (' + got.length + ' letras, ' + diagN + ' parte(s))');
     diag = []; got = null;
     dcSend(phone(), { t: 'diag-req' });

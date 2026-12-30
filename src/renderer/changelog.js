@@ -16,6 +16,22 @@
 //          `node scripts/news-prints.js <versão>`. Versão sem nada para a pessoa acessar (só consertos): how: []
 const CHANGELOG = [
   {
+    v: '1.0.82',
+    title: 'Revisão geral: conexão mais firme e menos travadas',
+    items: [
+      '**Sala que cai e volta:** todos se reconectam em poucos segundos, e a tela de cada amigo volta com o mesmo volume, em tela cheia e com o replay ligado, como estava.',
+      '**Placa de vídeo travada:** a tela ficava congelada para todos sem aviso. Agora o app percebe e recomeça a transmissão sozinho.',
+      '**Imagem:** a qualidade volta a subir depois de um aperto da internet, e quem tem internet fraca recebe uma versão mais leve quando precisa.',
+      '**Privacidade:** transmitindo só uma janela, o monitor inteiro podia aparecer por um instante quando a captura recomeçava. Corrigido.',
+      '**Som:** em "Só: programa", continua quando o jogo é fechado e aberto de novo.',
+      '**Clipes no meio do jogo:** a pasta não abre mais por cima. Um som curto avisa que salvou.',
+      '**Gravação:** se parar no meio, o app avisa e salva o que já tinha gravado.',
+      '**Atalhos (Ctrl+Shift+S, M, O e C):** agora só funcionam dentro de uma sala. Fora dela, as teclas ficam livres para os outros programas.',
+      'toddy bucha',
+    ],
+    how: [],
+  },
+  {
     v: '1.0.81',
     title: 'O app pode avisar sozinho quando algo dá errado',
     items: [

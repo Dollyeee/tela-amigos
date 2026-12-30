@@ -133,7 +133,7 @@ window.Vida = (() => {
         continue;
       }
       // sobe rápido e desce devagar, como o ponteiro de verdade
-      t.vu = v > (t.vu || 0) ? t.vu * 0.35 + v * 0.65 : t.vu * 0.75 + v * 0.25;
+      t.vu = v > (t.vu || 0) ? (t.vu || 0) * 0.35 + v * 0.65 : t.vu * 0.75 + v * 0.25;
       host.style.setProperty('--nivel', t.vu.toFixed(3));
       if (!host.dataset.nivel) host.dataset.nivel = '1';
     }

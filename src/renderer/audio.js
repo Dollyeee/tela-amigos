@@ -1,3 +1,26 @@
+// Quando o dispositivo de som falha ou o serviço de som do Chromium cai (visto no registro em 2026-12-05), os
+// AudioContext param e não voltam sozinhos: a transmissão seguia sem som, e as telas dos amigos mudas, até reabrir o app.
+// Aqui cada um é religado, e conferido a cada 2 s.
+window.KeepAudio = (() => {
+  const all = new Map(); // contexto -> { name, tries }
+  function wake(c) {
+    const w = all.get(c);
+    if (!w) return;
+    if (c.state === 'closed') { all.delete(c); return; }
+    if (c.state === 'running') { if (w.tries > 2) console.warn(`som (${w.name}): voltou`); w.tries = 0; return; }
+    if (++w.tries === 3) console.warn(`som (${w.name}) parado (${c.state}): religando`); // (as primeiras são o início normal)
+    c.resume().catch(() => {});
+  }
+  setInterval(() => { for (const c of [...all.keys()]) wake(c); }, 2000);
+  return {
+    add(c, name) {
+      all.set(c, { name, tries: 0 });
+      c.addEventListener('error', () => { console.warn(`som (${name}): o dispositivo falhou`); setTimeout(() => wake(c), 500); });
+      return c;
+    },
+  };
+})();
+
 // Recebe o PCM do AudioHelper (via processo principal) e transforma num MediaStreamTrack
 // que vai junto com a tela. Esse áudio NÃO é tocado localmente.
 window.HelperAudio = (() => {
@@ -10,6 +33,7 @@ window.HelperAudio = (() => {
       this.R = new Float32Array(this.cap);
       this.w = 0; this.r = 0; this.n = 0;
       this.primed = false;
+      this.k = 0;
       this.port.onmessage = (e) => {
         const s = new Int16Array(e.data);
         const frames = s.length >> 1;
@@ -33,7 +57,20 @@ window.HelperAudio = (() => {
         if (this.n >= 1440) this.primed = true; // espera 30 ms antes de tocar
         else { l.fill(0); r.fill(0); return true; }
       }
-      for (let i = 0; i < l.length; i++) {
+      // Um soluço deixa a fila mais comprida, e o som ficava até 150 ms atrasado da imagem até o fim da transmissão. Com
+      // mais de 60 ms guardados, um bloco em cada 4 toca 1 amostra a mais (0,2% mais rápido: não dá para ouvir).
+      const q = l.length;
+      if (this.n > 2880 && (this.k = (this.k + 1) & 3) === 0) {
+        for (let i = 0; i < q; i++) {
+          const p = (i * (q + 1)) / q, j = Math.floor(p), f = p - j;
+          const a = (this.r + j) % this.cap, b = (a + 1) % this.cap;
+          l[i] = this.L[a] * (1 - f) + this.L[b] * f;
+          r[i] = this.R[a] * (1 - f) + this.R[b] * f;
+        }
+        this.r = (this.r + q + 1) % this.cap; this.n -= q + 1;
+        return true;
+      }
+      for (let i = 0; i < q; i++) {
         if (this.n > 0) {
           l[i] = this.L[this.r]; r[i] = this.R[this.r];
           this.r = (this.r + 1) % this.cap; this.n--;
@@ -49,7 +86,7 @@ window.HelperAudio = (() => {
 
   async function start(mode, pid, device, block) {
     await stop();
-    ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    ctx = window.KeepAudio.add(new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' }), 'transmissão');
     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
@@ -99,7 +136,7 @@ window.ClipAudio = (() => {
     if (starting) return starting; // outro pedido começou enquanto esperava
     if (ctx) return;
     starting = (async () => {
-      const c = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' });
+      const c = window.KeepAudio.add(new AudioContext({ sampleRate: 48000, latencyHint: 'playback' }), 'clipes');
       try {
         const url = URL.createObjectURL(new Blob([window.HelperAudio.WORKLET], { type: 'text/javascript' }));
         await c.audioWorklet.addModule(url);
@@ -177,7 +214,7 @@ window.TileAudio = (() => {
   let ctx = null;
   const all = new Set();
   function context() {
-    if (!ctx) ctx = new AudioContext({ latencyHint: 'interactive' });
+    if (!ctx) ctx = window.KeepAudio.add(new AudioContext({ latencyHint: 'interactive' }), 'telas dos amigos');
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     return ctx;
   }

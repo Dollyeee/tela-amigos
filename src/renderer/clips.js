@@ -27,6 +27,8 @@ window.Clips = (() => {
     }
 
     init() {}
+    // parou sozinho no meio (só a gravação avisa: o replay recomeça com outro codificador)
+    died(why) { if (this.fixedSize && !this.stopped && this.opts.onDead) setTimeout(() => this.opts.onDead(why), 0); }
 
     // câmera do amigo por cima, na posição em que ela está na tela (bordas arredondadas)
     drawCam(g, W, H) {
@@ -152,7 +154,7 @@ window.Clips = (() => {
           }
           if (!this.stopped) await new Promise((r) => setTimeout(r, 100)); // (nunca um laço sem pausa)
         }
-      } catch (e) { console.warn('clipe', e); }
+      } catch (e) { console.warn('clipe', e); this.died('o codificador de vídeo parou'); }
       // flush antes de fechar: close() joga fora o que ainda está na fila (fim da gravação)
       if (encoder) { try { await encoder.flush(); } catch {} try { encoder.close(); } catch {} }
     }
@@ -235,6 +237,8 @@ window.Clips = (() => {
           if (!this.stopped) await new Promise((r) => setTimeout(r, 100)); // (nunca um laço sem pausa)
         }
       } catch (e) { console.warn('clipe (áudio)', e); }
+      // gravação: sem som novo o arquivo não anda (o vídeo fica esperando na memória, ~5 GB por hora)
+      if (!this.stopped && this.fixedSize) { if (this.withAudio) this.died('o som parou'); else if (!this.muxer) this.hasAudio = false; }
       if (encoder) { try { await encoder.flush(); } catch {} try { encoder.close(); } catch {} }
     }
 
@@ -351,7 +355,7 @@ window.Clips = (() => {
       this.closed = true;
       try { if (this.muxer) this.muxer.finalize(); } catch (e) { console.warn('gravação (finalizar)', e); }
       await this.ready.catch(() => {});
-      return this.handle ? window.native.recClose(this.handle, !this.muxer) : null;
+      return this.handle ? window.native.recClose(this.handle, !this.muxer, gameDrawing()) : null;
     }
   }
 
@@ -393,14 +397,18 @@ window.Clips = (() => {
     const r = buffers.get(id);
     const mp4 = build(id);
     if (!r || !mp4) return null;
-    const file = await window.native.saveClip(r.name, mp4.buffer);
+    const file = await window.native.saveClip(r.name, mp4.buffer, gameDrawing());
     return { file, seconds: mp4.seconds };
   }
 
+  // o número do amigo mudou (a sala reiniciou): o replay e a gravação dele continuam
+  function rename(from, to) {
+    for (const m of [buffers, recordings]) if (m.has(from)) { const r = m.get(from); m.delete(from); r.id = to; m.set(to, r); }
+  }
   function stop(id) { if (buffers.has(id)) { buffers.get(id).stop(); buffers.delete(id); } }
 
   return {
-    toggle, build, save, stop, isOn: (id) => buffers.has(id), ids: () => [...buffers.keys()],
+    toggle, build, save, stop, rename, isOn: (id) => buffers.has(id), ids: () => [...buffers.keys()],
     startRecording, stopRecording, isRecording: (id) => recordings.has(id), recInfo, recordingIds: () => [...recordings.keys()],
     recReady, recByHandle,
   };

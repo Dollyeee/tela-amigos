@@ -302,11 +302,29 @@ function createWindow() {
     if (details.reason === 'clean-exit') return;
     recoveredFrom = details.reason;
     reportKeeper.crashed();
+    // o que era da página que caiu e ficaria para trás: sobreposições congeladas, mãozinhas no monitor, "transmitindo" na bandeja
+    for (const w of [...overlays]) { try { w.destroy(); } catch {} }
+    for (const id of [...handWins.keys()]) destroyHand(id);
+    if (trailWin && !trailWin.isDestroyed()) trailWin.destroy();
+    if (regionWin && !regionWin.isDestroyed()) regionWin.destroy();
+    trayStatus = { room: '', people: [], sharing: false };
+    roomHotkeys(false);
+    if (tray) updateTray();
     setTimeout(() => { if (win && !win.isDestroyed()) win.reload(); }, 1000);
   });
   win.on('session-end', () => reportKeeper.closing()); // o Windows está desligando: não é queda
-  win.webContents.on('unresponsive', () => console.warn('interface sem responder'));
-  win.webContents.on('responsive', () => console.warn('interface voltou a responder'));
+  // travada de vez (45 s sem responder): recomeça, como quando ela cai (acima). Antes ficava assim até a pessoa fechar
+  let hungTimer = null;
+  win.webContents.on('unresponsive', () => {
+    console.warn('interface sem responder');
+    clearTimeout(hungTimer);
+    hungTimer = setTimeout(() => {
+      if (!win || win.isDestroyed() || win.webContents.isDevToolsOpened()) return;
+      console.error('interface travada há 45 s: recomeçando');
+      win.webContents.forcefullyCrashRenderer();
+    }, 45000);
+  });
+  win.webContents.on('responsive', () => { clearTimeout(hungTimer); console.warn('interface voltou a responder'); });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.setWindowOpenHandler(({ url }) => {
     // janela de sobreposição (tela de um amigo por cima do jogo)
@@ -545,7 +563,10 @@ ipcMain.handle('video:target', (_e, { sourceId, displayId }) => {
   const m = /^window:(\d+):/.exec(sourceId);
   if (m) return { type: 'window', hwnd: Number(m[1]) };
   const displays = screen.getAllDisplays();
-  const d = displays.find((x) => String(x.id) === String(displayId)) || screen.getPrimaryDisplay();
+  const chosen = displays.find((x) => String(x.id) === String(displayId));
+  // o monitor escolhido foi desligado ou desconectado: antes ia o principal no lugar dele, sem a pessoa saber
+  if (!chosen && displayId) throw new Error('o monitor escolhido não está mais ligado');
+  const d = chosen || screen.getPrimaryDisplay();
   const center = { x: Math.round(d.bounds.x + d.bounds.width / 2), y: Math.round(d.bounds.y + d.bounds.height / 2) };
   const p = screen.dipToScreenPoint ? screen.dipToScreenPoint(center) : center;
   return { type: 'monitor', x: Math.round(p.x), y: Math.round(p.y) };
@@ -602,13 +623,26 @@ function setupAutoUpdate() {
   const { autoUpdater } = require('electron-updater');
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true; // se não reiniciar, instala ao fechar
+  autoUpdater.disableWebInstaller = true;
+  // o registro dele: só a primeira linha e sem repetir (sem internet, cada tentativa enchia o registro com a página de erro
+  // inteira, a cada 5 min, e empurrava para fora o que interessa num diagnóstico)
+  let lastUpdLog = '';
+  const updLog = (lv) => (m) => {
+    const line = String((m && m.message) || m).split(/\r?\n/)[0].slice(0, 300);
+    if (line === lastUpdLog) return;
+    lastUpdLog = line;
+    console[lv](`atualização: ${line}`);
+  };
+  autoUpdater.logger = { info: () => {}, debug: () => {}, warn: updLog('warn'), error: updLog('error') };
 
   let ready = null;      // versão já baixada
   let lastCheck = 0;
+  let downloading = false; // a interface está mostrando "Baixando...": se falhar, ela precisa saber
+  let installing = false;  // pediu para reiniciar e atualizar
   let manual = false;    // o usuário clicou em "procurar": mostra também "já está atualizado"
   autoUpdater.on('checking-for-update', () => { if (manual) toRenderer('update:status', { state: 'checking' }); });
   autoUpdater.on('update-available', (info) => {
-    if (info.version !== ready) toRenderer('update:status', { state: 'downloading', percent: 0, version: info.version });
+    if (info.version !== ready) { downloading = true; toRenderer('update:status', { state: 'downloading', percent: 0, version: info.version }); }
   });
   autoUpdater.on('update-not-available', () => {
     if (manual && !ready) toRenderer('update:status', { state: 'latest', version: app.getVersion() });
@@ -618,12 +652,22 @@ function setupAutoUpdate() {
   autoUpdater.on('update-downloaded', (info) => {
     ready = info.version;
     updateReady = true;
-    manual = false;
+    manual = downloading = false;
     toRenderer('update:status', { state: 'ready', version: info.version });
   });
   autoUpdater.on('error', (e) => {
-    if (manual) toRenderer('update:status', { state: 'error', message: (e && e.message) || 'erro' });
-    manual = false;
+    const message = String((e && e.message) || 'erro').split(/\r?\n/)[0].slice(0, 200);
+    if (installing) { // o instalador não abriu (antivírus, disco): antes o app sumia sem dizer nada
+      installing = false;
+      cancelForceExit();
+      quitting = quitPrepared = false;
+      if (!helperHost) { startHelperHost(); connectRendererToHelper(); }
+      toRenderer('update:status', { state: 'error', message: `o instalador não abriu (${message}). Feche o app e abra de novo` });
+      return;
+    }
+    if (manual || downloading) toRenderer('update:status', { state: 'error', message });
+    if (downloading && ready) toRenderer('update:status', { state: 'ready', version: ready }); // a baixada antes continua valendo
+    manual = downloading = false;
   });
 
   // Continua procurando mesmo com uma versão já baixada: se saiu outra mais nova nesse meio
@@ -650,7 +694,6 @@ function setupAutoUpdate() {
     if (!(await waitAudioHelperGone(3000))) {
       // não terminou: NÃO roda o instalador agora (fica para a próxima vez que fechar o app)
       console.warn(`AudioHelper (pid ${audioHelperPid}) não terminou: atualização adiada`);
-      autoUpdater.autoInstallOnAppQuit = false;
       quitting = false;
       if (!helperHost) { startHelperHost(); connectRendererToHelper(); }
       toRenderer('update:status', { state: 'error', message: 'o auxiliar de captura ainda estava fechando. Tente "Reiniciar e atualizar" de novo em alguns segundos' });
@@ -659,6 +702,7 @@ function setupAutoUpdate() {
     await rememberRoomForUpdate();
     quitPrepared = true; // helper já parado e sala anotada: a saída não precisa esperar de novo
     forceExitSoon(10000);
+    installing = true;
     autoUpdater.quitAndInstall(true, true);
   });
   updaterRef = autoUpdater;
@@ -714,14 +758,15 @@ ipcMain.handle('diag:save', async (_e, rendererText, opts = {}) => {
 });
 
 // ---- clipes: salva o MP4 em Vídeos\Tela Amigos ----
-ipcMain.handle('clip:save', (_e, name, buffer) => {
+// quiet = no meio de um jogo: abrir a pasta tirava a pessoa do jogo (pedido do dono em 2026-12-30)
+ipcMain.handle('clip:save', async (_e, name, buffer, quiet) => {
   const dir = videosDir();
   fs.mkdirSync(dir, { recursive: true });
   const safe = String(name || 'tela').replace(/[^\p{L}\p{N} _-]/gu, '').slice(0, 30) || 'tela';
   const stamp = fileStamp();
   const file = path.join(dir, `clipe-${safe}-${stamp}.mp4`);
-  fs.writeFileSync(file, Buffer.from(buffer));
-  if (!TEST_HIDDEN) shell.showItemInFolder(file);
+  await fs.promises.writeFile(file, Buffer.from(buffer)); // (~40 MB: sem travar o resto do app enquanto grava)
+  if (!TEST_HIDDEN && !quiet) shell.showItemInFolder(file);
   return file;
 });
 
@@ -776,14 +821,14 @@ ipcMain.on('rec:write', (_e, handle, data, position) => {
     toRenderer('rec:error', { handle, message: e.code === 'ENOSPC' ? 'disco cheio' : e.message });
   }
 });
-ipcMain.handle('rec:close', (_e, handle, empty) => {
+ipcMain.handle('rec:close', (_e, handle, empty, quiet) => {
   const r = recFiles.get(handle);
   if (!r) return null;
   recFiles.delete(handle);
   try { fs.closeSync(r.fd); } catch {}
   if (empty) { try { fs.unlinkSync(r.file); } catch {} return null; }
   console.log(`gravação salva: ${r.file}`);
-  if (!TEST_HIDDEN) shell.showItemInFolder(r.file);
+  if (!TEST_HIDDEN && !quiet) shell.showItemInFolder(r.file);
   return r.file;
 });
 app.on('will-quit', () => { for (const r of recFiles.values()) { try { fs.closeSync(r.fd); } catch {} } });
@@ -1016,7 +1061,11 @@ ipcMain.on('window:show', () => {
   win.show();
   win.focus();
 });
-ipcMain.on('tray:status', (_e, s) => { trayStatus = s && typeof s === 'object' ? s : trayStatus; updateTray(); });
+ipcMain.on('tray:status', (_e, s) => {
+  trayStatus = s && typeof s === 'object' ? s : trayStatus;
+  roomHotkeys(!!trayStatus.room);
+  updateTray();
+});
 
 function setupTray() {
   tray = new Tray(trayIcon('none'));
@@ -1027,7 +1076,15 @@ function setupTray() {
 // ---- teclas de atalho globais (funcionam com o jogo em primeiro plano) ----
 // Se outro programa já usa a tecla, o registro falha em silêncio: tenta um plano B e avisa
 // a interface quais atalhos ficaram valendo.
+// Só ficam ligadas dentro de uma sala. Antes valiam o tempo todo, até com o app só na bandeja, e tiravam Ctrl+Shift+C,
+// S, M e O dos outros programas (terminal, navegador, editor) o dia inteiro.
 const hotkeyResult = {};
+let hotkeysReady = false, hotkeysOn = false;
+function roomHotkeys(on) {
+  if (!hotkeysReady || on === hotkeysOn) return;
+  hotkeysOn = on;
+  if (on) setupHotkeys(); else globalShortcut.unregisterAll();
+}
 function setupHotkeys() {
   const keys = {
     share: ['Control+Shift+S', 'Control+Alt+S'],
@@ -1055,6 +1112,7 @@ app.on('will-quit', () => { if (app.isReady()) globalShortcut.unregisterAll(); }
 // janela perdida), sai à força depois de alguns segundos. Um processo "zumbi" sem janela
 // segurava a trava de cópia única e o app parecia não abrir mais.
 let exitWatchdog = null;
+function cancelForceExit() { clearTimeout(exitWatchdog); exitWatchdog = null; }
 function forceExitSoon(ms = 6000) {
   if (exitWatchdog) return;
   exitWatchdog = setTimeout(() => { console.warn('encerramento travado: saindo à força'); app.exit(0); }, ms);
@@ -1154,14 +1212,16 @@ function refreshIcons() {
   } catch {}
 }
 
+// relatórios de travamento ficam só neste PC (nada é enviado). Antes do "ready": só assim pega também os processos que
+// abrem junto com o app (placa de vídeo)
+if (gotLock) { try { require('electron').crashReporter.start({ uploadToServer: false }); } catch {} }
+
 if (gotLock) app.whenReady().then(() => {
   installDisplayMediaHandler();
   setTimeout(repairShortcuts, 5000);
   setTimeout(refreshIconsAfterUpdate, 8000);
   if (!process.env.TELA_PROFILE) restoreRoomAfterUpdate();
   console.log(`Tela Amigos v${app.getVersion()} iniciando (Windows ${os.release()})`);
-  // relatórios de travamento ficam só neste PC (nada é enviado)
-  try { require('electron').crashReporter.start({ uploadToServer: false }); } catch {}
   startHelperHost();
   createWindow();
   setTimeout(applyPriority, 3000);
@@ -1169,7 +1229,9 @@ if (gotLock) app.whenReady().then(() => {
   // cópias de teste (perfil próprio) não pegam atalhos globais nem a bandeja do app de verdade
   if (!process.env.TELA_PROFILE) {
     setupTray();
-    setupHotkeys();
+    setupHotkeys(); // descobre quais teclas estão livres (a interface mostra) e solta: valem dentro da sala
+    hotkeysReady = hotkeysOn = true;
+    roomHotkeys(!!trayStatus.room);
   }
   setupAutoUpdate();
 });
@@ -1189,6 +1251,7 @@ app.on('before-quit', (e) => {
   quitPrepared = true;
   e.preventDefault();
   const gen = ++quitGen;
+  if (updaterRef) updaterRef.autoInstallOnAppQuit = true; // (uma tentativa de fechar anterior pode ter adiado)
   (async () => {
     if (updateReady) await rememberRoomForUpdate();
     await waitHelperHostExit(13000);

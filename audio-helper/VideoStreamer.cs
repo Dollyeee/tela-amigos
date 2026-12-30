@@ -232,6 +232,7 @@ sealed unsafe class VideoStreamer : IDisposable
                 // teste: simula a primeira combinação falhando (como a placa errada no PC do amigo)
                 if (errors.Count == 0 && Environment.GetEnvironmentVariable("TELA_TEST_FAILFIRST") == "1")
                     throw new Exception("falha simulada (teste)");
+                nvidia = adapter.VendorId == 0x10DE;
                 StartWith(encIndex, adapter, target, maxW, maxH);
                 AdapterName = adapter.Desc;
                 encoderIndex = encIndex;
@@ -260,6 +261,7 @@ sealed unsafe class VideoStreamer : IDisposable
     public void StartLight(int maxW, int maxH)
     {
         var m = main ?? throw new Exception("sem transmissão principal");
+        nvidia = m.nvidia;
         lock (gpuLock)
         {
             if (!m.running || m.device == null) throw new Exception("a captura não está ligada");
@@ -936,7 +938,7 @@ sealed unsafe class VideoStreamer : IDisposable
                 using var tex = resource!.QueryInterface<ID3D11Texture2D>();
                 lock (gpuLock)
                 {
-                    if (device == null) return;
+                    if (device == null || !ddRunning) return; // (parou enquanto esta imagem esperava a vez: sem o recorte da janela, não usa)
                     if (info.LastMouseUpdateTime != 0 && cursor != null) cursor.Update(d, info);
                     // Janela minimizada: fica na última imagem dela. A duplicação é do monitor inteiro e
                     // o recorte continuaria no lugar onde a janela estava, mostrando ao vivo o que está
@@ -972,8 +974,16 @@ sealed unsafe class VideoStreamer : IDisposable
         ddThread = null;
         try { dup?.Dispose(); } catch { }
         dup = null;
-        lock (gpuLock) { try { cursor?.Dispose(); } catch { } cursor = null; }
-        ddHwnd = IntPtr.Zero;
+        lock (gpuLock)
+        {
+            try { cursor?.Dispose(); } catch { }
+            cursor = null;
+            // Transmitindo só uma JANELA: a cópia guardada é do monitor inteiro e o recorte depende do ddHwnd. Sem isto, enquanto
+            // a captura era refeita os quadros saíam sem o recorte: o monitor todo aparecia para os amigos por um instante.
+            // Assim o envio segue com a última imagem já recortada até a captura nova chegar.
+            if (ddHwnd != IntPtr.Zero) latestKept = false;
+            ddHwnd = IntPtr.Zero;
+        }
     }
 
     long ddHoldUntil; // (clock.ElapsedTicks) até quando a imagem da janela fica parada (minimizada/abrindo)
@@ -1007,6 +1017,7 @@ sealed unsafe class VideoStreamer : IDisposable
 
     void OnFrameArrived(Direct3D11CaptureFramePool pool, object _)
     {
+        if (closing) return;
         using var frame = pool.TryGetNextFrame();
         if (frame == null) return;
         var cs = frame.ContentSize;
@@ -1111,9 +1122,14 @@ sealed unsafe class VideoStreamer : IDisposable
             if (keepFrames) OnCapturedTexture(tex, cw, ch); // esta mesma imagem, agora guardando a cópia
             return;
         }
+        long tNow = Stopwatch.GetTimestamp(), gap = tNow - Volatile.Read(ref lastCaptureAt);
+        captureGap = gap > Stopwatch.Frequency / 10 ? gap : captureGap + (gap - captureGap) / 8; // (média; parou por 0,1 s: recomeça)
+        Volatile.Write(ref lastCaptureAt, tNow);
         capturedFrames++;
         statCaptured++;
     }
+    long lastCaptureAt;     // Stopwatch.GetTimestamp() da última imagem capturada
+    long captureGap = long.MaxValue / 4; // intervalo médio entre as capturas
 
     /// Converte a imagem que acabou de chegar, direto da textura do Windows. Se a placa não aceitar, passa a guardar a cópia
     /// inteira e converter depois (como era até a 1.0.78).
@@ -1320,6 +1336,9 @@ sealed unsafe class VideoStreamer : IDisposable
             cw = Math.Clamp((int)Math.Round(t.CropW * ow), 2, ox + ow - sx);
             ch = Math.Clamp((int)Math.Round(t.CropH * oh), 2, oy + oh - sy);
         }
+        // O vídeo só aceita tamanho par: uma janela de 1281x721 vira 1280x720. Sem isto a imagem inteira era reduzida 0,1% para
+        // caber (texto borrado) e sobrava uma faixa preta de 2 pontos; assim só a última linha/coluna fica de fora.
+        if ((cw & ~1) == Width && (ch & ~1) == Height) { cw = Width; ch = Height; }
         double s = Math.Min((double)Width / cw, (double)Height / ch);
         int dw = Math.Max(2, Math.Min(Width, (int)Math.Round(cw * s)) & ~1), dh = Math.Max(2, Math.Min(Height, (int)Math.Round(ch * s)) & ~1);
         int dx = ((Width - dw) / 2) & ~1, dy = ((Height - dh) / 2) & ~1;
@@ -1355,6 +1374,7 @@ sealed unsafe class VideoStreamer : IDisposable
         // keyframes e cenas pesadas saíam borrados e os bits não usados se perdiam (o Discord
         // mediu o mesmo: janela maior = imagem melhor e bitrate médio mais perto do alvo)
         SetCodec(CODECAPI_BufferSize, (uint)bitrateKbps * 1000 / (uint)fps * 8);
+        vbvKbps = bitrateKbps;
         SetCodecBool(CODECAPI_LowLatencyMode, true);
         SetCodec(CODECAPI_BPictureCount, 0u);
         // keyframe custa 6 a 10 quadros normais: com um a cada 4 s a imagem "respirava" (borrava) a
@@ -1479,8 +1499,11 @@ sealed unsafe class VideoStreamer : IDisposable
         bitrateKbps = kbps;
         // só o bitrate médio: mudar o buffer (VBV) faz o encoder reiniciar e gerar um keyframe
         // (medido na NVIDIA: com o bitrate menor os quadros-chave já saem menores sem mexer no buffer)
+        // Ele é acertado junto com o próximo quadro-chave (SubmitFrame).
         SetCodec(CODECAPI_MeanBitRate, (uint)kbps * 1000);
     }
+    int vbvKbps;   // o bitrate para o qual o buffer (VBV) está ajustado
+    bool nvidia;   // só foi conferido nela: nas outras placas o buffer fica como começou
 
     public void RequestKeyFrame() => forceKey = true;
 
@@ -1547,6 +1570,20 @@ sealed unsafe class VideoStreamer : IDisposable
         Program.SendJson(light ? new { type = "video-light-error", message } : new { type = "video-error", message });
     }
 
+    long tickBeat;  // a última volta do ritmo fixo (Stopwatch.GetTimestamp); 0 = ainda não começou
+    long lastOutAt; // a última saída do encoder
+    /// Há quantos segundos o ritmo fixo não dá uma volta (0 = não está rodando). Preso dentro de uma chamada da placa, não
+    /// sai nem estatística: quem percebe é o vigia do Program.
+    public double TickSilentSecs
+    {
+        get
+        {
+            long b = Volatile.Read(ref tickBeat);
+            return !running || b == 0 ? 0 : (Stopwatch.GetTimestamp() - b) / (double)Stopwatch.Frequency;
+        }
+    }
+    public void FailHung() => Fail("a placa de vídeo parou de responder no meio da transmissão");
+
     int outputErrors;
     void DrainOutput()
     {
@@ -1570,6 +1607,7 @@ sealed unsafe class VideoStreamer : IDisposable
             return;
         }
         outputErrors = 0;
+        Volatile.Write(ref lastOutAt, Stopwatch.GetTimestamp());
 
         using var sample = odb.Sample;
         odb.Events?.Dispose();
@@ -1672,6 +1710,7 @@ sealed unsafe class VideoStreamer : IDisposable
         timeBeginPeriod(1);
         IntPtr timer = CreateWaitableTimerExW(IntPtr.Zero, null, 0x2 /*HIGH_RESOLUTION*/, 0x1F0003);
         long periodTicks = Stopwatch.Frequency / fps;
+        lastOutAt = Stopwatch.GetTimestamp();
         long start = clock.ElapsedTicks;
         long n = 0;
         long lastStats = start;
@@ -1681,9 +1720,12 @@ sealed unsafe class VideoStreamer : IDisposable
             while (running)
             {
                 n++;
-                long due = start + n * periodTicks;
+                Volatile.Write(ref tickBeat, Stopwatch.GetTimestamp());
+                if (testHangTick && !light && n > fps * 3 && Interlocked.Exchange(ref hangTickUsed, 1) == 0) lock (gpuLock) Thread.Sleep(Timeout.Infinite);
+                // (a conta inteira, e não n x intervalo arredondado: o ritmo se afastava ~14 ms por hora do horário dos quadros)
+                long due = start + n * Stopwatch.Frequency / fps;
                 long now = clock.ElapsedTicks;
-                if (now > due + periodTicks * 4) { n = (now - start) / periodTicks; continue; } // travou: pula
+                if (now > due + periodTicks * 4) { n = (now - start) * fps / Stopwatch.Frequency; continue; } // travou: pula
                 WaitUntil(timer, due);
 
                 // estatísticas e verificação da placa uma vez por segundo (antes de qualquer "continue")
@@ -1693,6 +1735,9 @@ sealed unsafe class VideoStreamer : IDisposable
                     lastStats = clock.ElapsedTicks;
                     var removed = device.DeviceRemovedReason;
                     if (removed.Failure) { Fail($"a placa de vídeo foi reiniciada (0x{removed.Code:X8})"); break; }
+                    // a versão leve: recebendo quadros há 6 s sem devolver nenhum (na principal quem vigia é o app, pelas estatísticas)
+                    if (light && Volatile.Read(ref inFlight) > 0 && Stopwatch.GetTimestamp() - Volatile.Read(ref lastOutAt) > Stopwatch.Frequency * 6)
+                    { Fail("o codificador da versão leve parou de entregar imagens"); break; }
                     if (!warnedNoFrames && Captured() == 0 && clock.ElapsedTicks - start > Stopwatch.Frequency * 4)
                     {
                         warnedNoFrames = true;
@@ -1708,9 +1753,20 @@ sealed unsafe class VideoStreamer : IDisposable
 
                 if (Captured() == 0) continue;                  // nada capturado ainda
 
+                // Jogo a ~60 quadros: a imagem nova às vezes chega 1 ou 2 ms DEPOIS da hora de mandar. Aí ia a anterior repetida, e
+                // no quadro seguinte uma era pulada: uma tremida que se vê em movimento (simulado: 110 a 240 por minuto). Se a
+                // captura vem nesse ritmo e a próxima está para chegar, espera até 4 ms por ela (sobram 0 a 50 por minuto).
+                bool waited = false;
+                if (main == null && !testNoLate && lateScore <= 2 && Captured() == lastSubmitCaptured && captureGap < periodTicks * 14 / 10)
+                {
+                    long until = due + Math.Min(Stopwatch.Frequency / 250, periodTicks / 4);
+                    while (running && Captured() == lastSubmitCaptured && clock.ElapsedTicks < until) { waited = true; Thread.Sleep(1); }
+                    if (!running) break;
+                }
+
                 // Até 1 ms antes do próximo intervalo este quadro ainda pode sair (com o horário real).
                 long deadline = testNoLate ? 0 : due + periodTicks - Stopwatch.Frequency / 1000;
-                bool offGrid = false, encSlow = false;
+                bool offGrid = waited, encSlow = false;
 
                 // Placa disputada por um jogo pesado (o encoder leva mais que um intervalo por quadro):
                 // não gasta a vez dele repetindo uma imagem que já foi. Espera a próxima captura e manda
@@ -1786,7 +1842,10 @@ sealed unsafe class VideoStreamer : IDisposable
     void WaitUntil(IntPtr timer, long dueTicks)
     {
         long remaining = dueTicks - clock.ElapsedTicks;
-        long ms2 = Stopwatch.Frequency / 500;
+        // 1 ms de folga girando a CPU até a hora exata (medido: mesma precisão dos 2 ms de antes, 0,003 ms em 99% das vezes, com
+        // menos da metade do processador)
+        long ms2 = Stopwatch.Frequency / 1000;
+        if (timer == IntPtr.Zero) while (dueTicks - clock.ElapsedTicks > 2 * ms2) Thread.Sleep(1); // Windows sem o relógio de precisão
         if (timer != IntPtr.Zero && remaining > ms2)
         {
             long rel100ns = -(long)((remaining - ms2) * 10_000_000.0 / Stopwatch.Frequency);
@@ -1833,6 +1892,10 @@ sealed unsafe class VideoStreamer : IDisposable
         if (forceKey)
         {
             forceKey = false;
+            // O bitrate mudou bastante desde que o buffer foi ajustado: acerta agora, que o quadro-chave vai sair de qualquer
+            // jeito. Uma transmissão que começou com pouca banda e subiu ficava com o buffer pequeno (cenas pesadas borradas).
+            int want = bitrateKbps;
+            if (nvidia && Math.Abs(want - vbvKbps) * 4 > vbvKbps) { vbvKbps = want; SetCodec(CODECAPI_BufferSize, (uint)want * 1000 / (uint)fps * 8); }
             SetCodec(CODECAPI_ForceKeyFrame, 1u);
         }
         lock (submitTicks) submitTicks[time100ns] = clock.ElapsedTicks;
@@ -1876,14 +1939,35 @@ sealed unsafe class VideoStreamer : IDisposable
     // ================================================================ fim
     static readonly bool testHangStop = Environment.GetEnvironmentVariable("TELA_TEST_HANGSTOP") == "1";
     static int hangStopUsed;
+    // teste: TELA_TEST_HANGTICK=1 prende o ritmo fixo depois de ~3 s, uma vez, com a trava da placa na mão (uma chamada que não volta)
+    static readonly bool testHangTick = Environment.GetEnvironmentVariable("TELA_TEST_HANGTICK") == "1";
+    static int hangTickUsed;
 
+    volatile bool closing; // parando: imagens que ainda chegarem não valem mais
     public void Dispose()
     {
         running = false;
+        closing = true;
+        ddRunning = false;
         if (droppedHandler != null && Program.OnVideoDropped == droppedHandler) Program.OnVideoDropped = null;
         if (droppedHandler != null && Program.OnVideoDroppedLight == droppedHandler) Program.OnVideoDroppedLight = null;
         CurrentStep = "parar o encoder";
         bool tickDone = tickThread == null || tickThread.Join(3000);
+        // A captura para antes do encoder: se ele ficar preso no driver, ela seguia ligada até o app fechar (placa trabalhando à
+        // toa e, no Windows 10, a borda amarela na tela)
+        if (!light)
+        {
+            CurrentStep = "parar a captura";
+            if (tickDone) { try { StopCaptureOnly(); } catch { } }
+            else
+            {
+                // O ritmo ficou preso numa chamada da placa, talvez segurando a trava (gpuLock): só manda o Windows parar, sem
+                // esperar por ela nem soltar o que ele ainda pode estar usando
+                try { if (framePool != null) framePool.FrameArrived -= OnFrameArrived; } catch { }
+                try { session?.Dispose(); } catch { }
+            }
+            CurrentStep = "parar o encoder";
+        }
         // teste: TELA_TEST_HANGSTOP=1 faz a primeira parada do encoder ficar presa para sempre (como a placa do Doge)
         if (testHangStop && !light && Interlocked.Exchange(ref hangStopUsed, 1) == 0) Thread.Sleep(Timeout.Infinite);
         // (cada chamada no seu try: com o encoder em erro, um aviso recusado pulava o Shutdown, que é
@@ -1898,9 +1982,6 @@ sealed unsafe class VideoStreamer : IDisposable
             // agora faria ela usar objetos já destruídos e o helper cair (levando o áudio junto).
             // Melhor vazar esses objetos do que derrubar o processo.
             Log("threads do vídeo não pararam a tempo: objetos da placa não foram liberados");
-            try { if (framePool != null) framePool.FrameArrived -= OnFrameArrived; } catch { }
-            try { session?.Dispose(); } catch { }
-            ddRunning = false;
             return;
         }
         CurrentStep = "liberar a placa de vídeo";

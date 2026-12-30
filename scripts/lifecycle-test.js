@@ -1009,6 +1009,18 @@ async function pageA() {
       check('"Imagem lisa" põe o som em 350 ms e sair dela devolve ao normal', at350 && back, 'em lisa=' + at350 + ' depois=' + audioRecvs.map((r) => r.jitterBufferTarget).join(','));
     }
 
+    // ---------------------------------------------------------------- 6b) refazer a conexão com um amigo, transmitindo
+    {
+      const real = peer(), id0 = real.id;
+      // refazer a conexão de verdade, dos dois lados (o B confere que o quadro da minha tela é o mesmo)
+      rebuiltAt.delete(real.name);
+      const did = rebuildPeer(id0, true);
+      await until(() => { const p = peer(); return p && p !== real && p.pc.connectionState === 'connected' && p.pc.signalingState === 'stable'; }, 15000, 'conexão refeita');
+      check('refazer a conexão: volta a conectar com o mesmo amigo', did && peer().id === id0 && peer().epoch > (real.epoch || 0), 'época ' + (real.epoch || 0) + ' -> ' + peer().epoch);
+      check('refazer a conexão: não repete em menos de 45 s', rebuildPeer(id0, true) === false);
+      rebuiltAt.delete(real.name);
+    }
+
     // ---------------------------------------------------------------- 7) troca de codec com reinício em andamento
     await stopShare();
     if (!window.Sdp.hasH265() || !peer().h265) log('CHECK pulado troca de codec (este PC não tem H.265)');
@@ -1160,6 +1172,75 @@ async function pageA() {
         state.peers.delete(stuck.id);
         rebuildPeer = realRebuild;
         newRebuilds.delete('Parado');
+      }
+    }
+
+    // ---------------------------------------------------------------- 7b2) voltas e refazimentos (revisão da 1.0.82)
+    {
+      const real = peer(), id0 = real.id, order0 = state.order.join(), focus0 = state.focusId;
+      // a sala reiniciou e o amigo voltou com outro número: a mesma pessoa, na mesma posição (tudo síncrono)
+      state.focusId = id0;
+      renamePeer(real, '~teste');
+      const mid = state.peers.get('~teste') === real && !state.peers.has(id0) && state.focusId === '~teste' && !state.order.includes(id0);
+      renamePeer(real, id0);
+      check('sala reiniciada: o amigo troca de número sem perder a posição nem o foco', mid && state.peers.get(id0) === real && state.focusId === id0 && state.order.join() === order0);
+      state.focusId = focus0;
+
+      // resolução inteligente
+      const steps = (cur, kbps, opts) => { const st = { low: 0, high: 0 }; let r = null; for (let i = 0; i < 40 && !r; i++) r = smartStep(st, cur, 1080, kbps, 60, 'h264', 4, 10, opts); return r; };
+      const need = smartNeedKbps(smartUp(720, 1080), 60, 'h264');
+      check('resolução inteligente: com o limite um pouco abaixo do degrau de cima, encostar no limite basta para subir',
+        steps(720, need * 0.85, { cap: need * 0.85 }) === 'up' && steps(720, need * 0.85, {}) === null && steps(720, need * 0.5, { cap: need * 0.5 }) === null);
+      check('resolução inteligente: tela parada (quase nada saindo) não conta como rede fraca', steps(1080, 60, { busy: false }) === null && steps(1080, 60, { busy: true }) === 'down');
+
+      // versão leve em rede ruim: corta, respeita o piso e volta ao teto
+      const lp = { name: 'Leve', lightMax: 0 }, ln = {}, lsh = { codec: 'h264', lightKbps: lightKbps('h264') };
+      let now = Date.now(), low = Infinity;
+      for (let i = 0; i < 40; i++) { now += 1000; const v = lightLimit(lsh, lp, ln, { fresh: true, loss: 0.3, rtt: 0.05, bwe: 0, pace: 0 }, 0.7, now); if (v < low) low = v; }
+      for (let i = 0; i < 90 && lp.lightMax; i++) { now += 1000; lightLimit(lsh, lp, ln, { fresh: true, loss: 0, rtt: 0.05, bwe: 0, pace: 0 }, 1, now); }
+      check('versão leve: perda alta corta até o piso de 400 kb/s e, com a rede boa, volta ao teto', Math.round(low * 0.85) === 400 && !lp.lightMax, Math.round(low * 0.85) + ' / ' + lp.lightMax);
+
+      // teste de conexão: a espera que ficou para trás não apaga a da medição seguinte
+      const w1 = dcWait({ id: 'med' }, 'pong', 40).then(() => 'ok', () => 'falhou');
+      const w2 = dcWait({ id: 'med' }, 'pong', 3000);
+      const first = await w1, still = stWait.has('med:pong');
+      if (still) stWait.get('med:pong')('chegou');
+      check('teste de conexão: a medição seguinte continua valendo quando a anterior desiste', first === 'falhou' && still && await Promise.race([w2, sleep(500)]) === 'chegou');
+
+      // captura que não manda nenhuma imagem: tenta de novo até trocar de método (janela: uma vez só)
+      const share0 = state.share, ns0 = state.nativeStats, fail0 = captureFail;
+      let tries = 0;
+      captureFail = () => { tries++; };
+      const starve = (type) => {
+        tries = 0;
+        state.share = { native: true, source: { type } }; state.nativeStats = null;
+        shareStartWatch();
+        for (let i = 0; i < 3; i++) { state.share.watchT0 -= 11000; shareStartWatch(); }
+        return tries;
+      };
+      let sc = 0, wi = 0;
+      try { sc = starve('screen'); wi = starve('window'); } finally { state.share = share0; state.nativeStats = ns0; captureFail = fail0; }
+      check('nenhuma imagem da captura: tela insiste a cada 10 s, janela (pode estar minimizada) só uma vez', sc === 3 && wi === 1, sc + ' / ' + wi);
+
+      // captura do Chromium com o som pelo auxiliar: ele caiu, o som volta sozinho (uma vez por minuto)
+      const keep = { start: window.HelperAudio.start, stop: window.HelperAudio.stop, send: window.applySendParams, st: window.sendState, sfu: window.sfuSync };
+      let starts = 0;
+      const track = { kind: 'audio', readyState: 'live', stop() {} };
+      window.HelperAudio.start = async () => { starts++; return track; };
+      window.HelperAudio.stop = async () => {};
+      window.applySendParams = window.sendState = window.sfuSync = () => {};
+      try {
+        const sh = state.share = { audio: {}, settings: { ...state.settings, audio: 'all' }, video: null, height: 1080 };
+        clearToasts();
+        await restartShareAudio(sh);
+        const again = sh.audio === track && !toasts().some((x) => /O som da transmissão parou/.test(x));
+        await restartShareAudio(sh);
+        check('som da transmissão: o auxiliar caiu e o som volta sozinho; caindo de novo logo depois, avisa', again && starts === 1 && sh.audio === null && toasts().some((x) => /O som da transmissão parou/.test(x)), starts + ' ' + again);
+      } finally {
+        state.share = share0;
+        window.HelperAudio.start = keep.start; window.HelperAudio.stop = keep.stop;
+        window.applySendParams = keep.send; window.sendState = keep.st; window.sfuSync = keep.sfu;
+        clearToasts();
       }
     }
 
@@ -1411,7 +1492,17 @@ async function pageB() {
     localStorage.setItem('autoJoin', '0');
     if (!joined) { $('#name').value = 'VIDA B'; checkName(); joinRoom('127.0.0.1'); await until(() => !$('#room').classList.contains('hidden'), 15000, 'entrar na sala'); }
     window.Foto.setMine(await window.Foto.fromFile(await window.T.photoFile('#3a8', '#fd4'))); // a foto do B vai para o A (ele confere)
+    // o A refaz a conexão no meio do roteiro: o quadro da tela dele tem de continuar o mesmo (volume, zoom, tela cheia, replay)
+    const rb = rebuildPeer;
+    let redo = null;
+    rebuildPeer = (id, tell, epoch) => {
+      const p = state.peers.get(id), el = p && p.tile && p.tile.el;
+      const r = rb(id, tell, epoch), q = state.peers.get(id);
+      if (r && !tell) redo = { had: !!el, same: !!(q.tile && q.tile.el === el), fresh: q !== p };
+      return r;
+    };
     await until(() => /fim-a/.test($('#chat-log').textContent), 170000, 'A terminar');
+    check('refazer a conexão: o quadro da tela do amigo continua o mesmo', !!redo && redo.fresh && redo.same, JSON.stringify(redo));
     const rowA = [...document.querySelectorAll('#people li')].find((l) => /VIDA A/.test(l.textContent));
     check('foto: a do A chegou no B e aparece na lista de pessoas', window.Foto.valid(window.Foto.of('VIDA A')) && !!rowA && !!rowA.querySelector('.av-photo'));
     if (window.SW_MODE) check('placa sem codificar: o amigo recebe o motivo (para o indicador dele)', sawSw === 'placa', String(sawSw));

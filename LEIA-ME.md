@@ -115,6 +115,7 @@ O link colado no campo de entrar do app também funciona (o app tira o código d
   os desenhos e os emotes no próprio monitor, sem aparecer na transmissão (cada um com sua opção em Opções).
 - A **câmera** de cada amigo pode ser arrastada e redimensionada (rodinha) na tela dele; fica salvo por amigo.
 - **Clipes**: ligue o replay numa tela e salve os últimos 30 s em MP4 (Vídeos\Tela Amigos).
+  No meio de um jogo a pasta não abre: um som curto confirma que salvou (v1.0.82).
 - **Gravação longa**: botão de câmera de vídeo na tela grava sem limite de tempo (com a câmera do amigo e o
   mesmo áudio dos clipes). Clique de novo para parar; o arquivo fica em Vídeos\Tela Amigos e continua
   aproveitável mesmo se o app fechar no meio.
@@ -147,6 +148,7 @@ O link colado no campo de entrar do app também funciona (o app tira o código d
   (placa travou), o replay começa outro sozinho; a gravação longa termina, como antes (não dá para trocar de
   codificador no meio do arquivo).
 - Atalhos globais: **Ctrl+Shift+S** transmitir/parar · **M** mutar todos · **O** destravar sobreposição · **C** salvar clipe.
+  Só valem dentro de uma sala: fora dela as teclas ficam livres para os outros programas (v1.0.82).
 - **Enviar diagnóstico**: gera um .txt na Área de Trabalho com tudo o que ajuda a achar problemas.
 - **Estatísticas** (S): FPS, bitrate, ping, buffer, travadas, perdas, rota, encoder.
 - **Rota por amigo** (menu de resolução na tela dele → "Conexão"): *Automática* troca sozinha para a internet direta quando o Radmin trava (ping alto/perdas por ~30 s) e volta se não conectar em 15 s; *Pelo Radmin/VPN* ou *Internet direta* fixam. Fica salvo por amigo.

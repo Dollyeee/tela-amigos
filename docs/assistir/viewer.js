@@ -8,7 +8,7 @@
 // sdp.js e sfu.js são cópias de src/renderer (scripts/web-sync.js copia; o teste confere que estão iguais).
 (() => {
   'use strict';
-  const VERSION = 'web-1';
+  const VERSION = 'web-2';
   const SERVER_DEFAULT = 'wss://tela-amigos.telaamigos-dolle.workers.dev';
   const SITE = 'https://dollyeee.github.io/tela-amigos/assistir/';
   const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
@@ -127,6 +127,15 @@
     }
     S.ws = ws;
     let opened = false, lastMsg = Date.now();
+    // conexão morta (celular saiu do Wi-Fi, tela apagada): não espera o fechamento "educado", que leva até ~10 s
+    const drop = () => {
+      const f = ws.onclose;
+      if (!f || ws !== S.ws) return;
+      ws.onclose = null;
+      try { ws.close(); } catch {}
+      f();
+    };
+    S.checkLink = () => { if (ws === S.ws && opened && Date.now() - lastMsg > 10000) drop(); };
     const timeout = setTimeout(() => { if (!opened) ws.close(); }, 8000);
     ws.onopen = () => {
       opened = true;
@@ -136,7 +145,7 @@
       clearInterval(heartbeat);
       heartbeat = setInterval(() => {
         if (ws !== S.ws) return;
-        if (Date.now() - lastMsg > 15000) { ws.close(); return; } // a sala parou de responder: reconecta
+        if (Date.now() - lastMsg > 15000) { drop(); return; } // a sala parou de responder: reconecta
         if (ws.readyState === 1) ws.send('{"type":"ping"}');
       }, 5000);
     };
@@ -184,7 +193,8 @@
         reconnectTry = 0;
         const peers = Array.isArray(msg.peers) ? msg.peers : [];
         if (S.inRoom) {
-          if (!msg.resumed || msg.id !== S.myId) {
+          const resumed = !!msg.resumed && msg.id === S.myId;
+          if (!resumed) {
             // a sala reiniciou (ou o lugar expirou): recomeça com todo mundo
             for (const id of [...S.peers.keys()]) removePeer(id);
             S.myId = msg.id;
@@ -196,7 +206,7 @@
             for (const p of peers) { const ex = S.peers.get(String(p.id)); if (ex && ex.name !== p.name) removePeer(String(p.id)); }
           }
           for (const p of peers) createPeer(String(p.id), String(p.name || '?'));
-          for (const peer of S.peers.values()) {
+          if (resumed) for (const peer of S.peers.values()) { // (conexão criada agora: o estado já foi)
             sendState(peer.id);
             sendRelay(peer.id, { kind: 'state-req' }); // o que eles mandaram enquanto eu estava fora se perdeu
             unstickNegotiation(peer);
@@ -299,8 +309,12 @@
         if (peer.iWant) sendWant(peer);
         if (peer.sfuPub) sendRelay(from, { kind: 'sfu-pull', on: !!peer.sfuIn });
         break;
-      case 'sdp': peer.sigChain = peer.sigChain.then(() => handleDescription(peer, data.description)); break;
-      case 'ice': peer.sigChain = peer.sigChain.then(() => handleCandidate(peer, data.candidate)); break;
+      case 'sdp':
+      case 'ice': {
+        const p = epochPeer(peer, data); // null: é de uma conexão que já foi refeita
+        if (p) p.sigChain = p.sigChain.then(() => (data.kind === 'sdp' ? handleDescription(p, data.description, data) : handleCandidate(p, data.candidate)));
+        break;
+      }
       case 'state': onState(peer, data); break;
       case 'photo':
         peer.photo = typeof data.img === 'string' && data.img.length <= 48000 && PHOTO_OK.test(data.img) ? data.img : null;
@@ -313,7 +327,10 @@
           out: Number.isFinite(data.out) ? data.out : null,
         };
         break;
-      case 'rebuild': rebuildPeer(from, false); break; // o amigo refez a conexão entre nós
+      case 'rebuild': // o amigo refez a conexão entre nós
+        if (Number.isFinite(data.e) && data.e <= peer.epoch) break; // aviso repetido, ou nós dois refizemos ao mesmo tempo
+        rebuildPeer(from, false, Number.isFinite(data.e) ? data.e : undefined);
+        break;
       case 'diag-req': sendMyDiag(peer, true).catch((e) => console.warn('enviar diagnóstico', e)); break;
       case 'chat': {
         const text = String(data.text || '').trim();
@@ -357,11 +374,11 @@
   }
 
   // ---------------------------------------------------------------- WebRTC com cada amigo
-  function createPeer(id, name) {
+  function createPeer(id, name, epoch = 0) {
     if (S.peers.has(id)) return;
     const pc = new RTCPeerConnection({ iceServers: S.ice, bundlePolicy: 'max-bundle' });
     const peer = {
-      id, name, pc,
+      id, name, pc, epoch, // epoch: o número desta conexão (ver epochPeer)
       polite: Number(S.myId) > Number(id),
       makingOffer: false, ignoreOffer: false, settingAnswer: false, pendingNegotiation: false, pendingCands: [],
       sigChain: Promise.resolve(),
@@ -379,7 +396,7 @@
     };
     pc.onicecandidate = ({ candidate }) => {
       // só IPv4 (o app ignora IPv6)
-      if (candidate && candidate.candidate && !candidateAddr(candidate).includes(':')) sendRelay(id, { kind: 'ice', candidate: candidate.toJSON() });
+      if (candidate && candidate.candidate && !candidateAddr(candidate).includes(':') && S.peers.get(id) === peer) sendRelay(id, { kind: 'ice', candidate: candidate.toJSON(), e: peer.epoch });
     };
     pc.ontrack = (e) => {
       if (e.track.kind === 'audio') peer.p2pAudio = e.track;
@@ -438,8 +455,14 @@
       const offer = await pc.createOffer();
       if (pc.signalingState !== 'stable') { peer.pendingNegotiation = true; return; }
       await pc.setLocalDescription(window.Sdp.stereoAnswer(offer));
-      sendRelay(peer.id, { kind: 'sdp', description: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } });
+      const d = pc.localDescription;
+      if (!d || d.type !== 'offer') return; // uma oferta do PC chegou no meio e desfez a minha
+      peer.offerN = (peer.offerN || 0) + 1;
+      peer.offerAt = Date.now();
+      peer.offerTries = 0;
+      sendDesc(peer, d, { n: peer.offerN });
     } catch (e) {
+      if (pc.signalingState === 'closed') return; // a conexão foi refeita enquanto a oferta era feita
       console.error('negociar', e);
       if (peerDesynced(peer, e)) return;
       peer.pendingNegotiation = true;
@@ -451,9 +474,55 @@
     }
   }
 
-  async function handleDescription(peer, description) {
+  // As mesmas regras do app (src/renderer/app.js, com a explicação completa): cada conexão tem um número ("e") que sobe
+  // quando ela é refeita, cada oferta tem o seu ("n") e a resposta diz qual respondeu ("re"). O que é de uma conexão
+  // anterior é ignorado, e uma oferta ou resposta perdida é mandada de novo IGUAL. Antes a oferta era desfeita e feita
+  // outra, o PC recusava ("order of m-lines") e a conexão inteira era refeita toda vez que a sala reiniciava.
+  function sendDesc(peer, d, extra) {
+    if (S.peers.get(peer.id) !== peer) return;
+    sendRelay(peer.id, { kind: 'sdp', description: { type: d.type, sdp: d.sdp }, e: peer.epoch, ...extra });
+  }
+  function epochPeer(peer, data) {
+    const e = Number.isFinite(data.e) ? data.e : null;
+    if (e == null || e === peer.epoch) return peer;
+    if (e < peer.epoch) {
+      if (Date.now() - (peer.nudgeAt || 0) > 3000) { peer.nudgeAt = Date.now(); sendRelay(peer.id, { kind: 'rebuild', e: peer.epoch }); }
+      return null;
+    }
+    const id = peer.id;
+    rebuildPeer(id, false, e);
+    sendRelay(id, { kind: 'state-req' }); // o estado que ele mandou junto com o aviso também se perdeu
+    return S.peers.get(id) || null;
+  }
+  function resendOffer(peer, why) {
+    const d = peer.pc.localDescription;
+    if (peer.pc.signalingState !== 'have-local-offer' || !d || d.type !== 'offer') return;
+    peer.offerAt = Date.now();
+    peer.offerTries = (peer.offerTries || 0) + 1;
+    console.warn(`oferta para ${peer.name} sem resposta (${why}): mandando de novo`);
+    sendDesc(peer, d, { n: peer.offerN });
+  }
+  setInterval(() => {
+    if (!S.ws || S.ws.readyState !== 1) return;
+    const now = Date.now();
+    for (const peer of S.peers.values()) {
+      if (peer.pc.signalingState !== 'have-local-offer' || peer.makingOffer || !peer.offerAt) continue;
+      const tries = peer.offerTries || 0;
+      if (tries < 6 && now - peer.offerAt > (tries < 3 ? 3000 : 10000)) resendOffer(peer, `${Math.round((now - peer.offerAt) / 1000)} s`);
+    }
+  }, 2000);
+
+  async function handleDescription(peer, description, tag = {}) {
     const pc = peer.pc;
+    if (pc.signalingState === 'closed') return;
     if (!description || (description.type !== 'offer' && description.type !== 'answer') || typeof description.sdp !== 'string') return;
+    if (description.type === 'answer') {
+      if (pc.signalingState !== 'have-local-offer' || (tag.re != null && tag.re !== peer.offerN)) return; // repetida ou de outra oferta
+    } else if (tag.n != null && tag.n === peer.gotN && peer.myAnswer) {
+      const cur = pc.currentLocalDescription; // a mesma oferta de novo: a minha resposta se perdeu
+      sendDesc(peer, cur && cur.type === 'answer' ? cur : peer.myAnswer, { re: tag.n });
+      return;
+    }
     try {
       const readyForOffer = !peer.makingOffer && (pc.signalingState === 'stable' || peer.settingAnswer);
       const collision = description.type === 'offer' && !readyForOffer;
@@ -466,9 +535,12 @@
         openDataChannel(peer); // a oferta do PC já traz o canal: entra aceito na resposta, sem oferta minha
         // "stereo=1" na resposta: sem isso o navegador decodifica o som estéreo do amigo em mono
         await pc.setLocalDescription(window.Sdp.stereoAnswer(await pc.createAnswer()));
-        sendRelay(peer.id, { kind: 'sdp', description: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } });
+        peer.gotN = tag.n;
+        peer.myAnswer = pc.currentLocalDescription || pc.localDescription;
+        sendDesc(peer, peer.myAnswer, { re: tag.n });
       }
     } catch (e) {
+      if (pc.signalingState === 'closed') return;
       console.error('sdp', e);
       peerDesynced(peer, e);
     }
@@ -480,12 +552,17 @@
     try { await peer.pc.addIceCandidate(candidate); } catch (e) { if (!peer.ignoreOffer) console.warn('ice', e.message); }
   }
 
+  // a sala caiu no meio de uma negociação: manda a mesma oferta de novo; se só os endereços se perderam, troca de novo
   function unstickNegotiation(peer) {
-    if (peer.pc.signalingState !== 'have-local-offer') return;
-    peer.sigChain = peer.sigChain
-      .then(() => peer.pc.signalingState === 'have-local-offer' && peer.pc.setLocalDescription({ type: 'rollback' }))
-      .then(() => { peer.makingOffer = false; negotiate(peer); })
-      .catch((e) => console.warn('desfazer negociação', e));
+    const n = peer.offerN;
+    clearTimeout(peer.unstickTimer);
+    peer.unstickTimer = setTimeout(() => {
+      if (S.peers.get(peer.id) !== peer) return;
+      if (peer.pc.signalingState === 'have-local-offer') { if (peer.offerN === n) resendOffer(peer, 'a sala caiu no meio'); return; }
+      if (peer.pc.signalingState === 'stable' && peer.pc.remoteDescription && ['new', 'connecting'].includes(peer.pc.connectionState)) {
+        try { peer.pc.restartIce(); } catch (e) { console.warn('reiniciar ICE', e.message); }
+      }
+    }, 1500);
   }
 
   // as duas pontas se perderam ("m-lines" fora de ordem): refaz a conexão dos dois lados (quem é "impolite" age)
@@ -503,19 +580,20 @@
   }
 
   const rebuiltAt = new Map();
-  function rebuildPeer(id, tell) {
+  function rebuildPeer(id, tell, epoch) {
     const peer = S.peers.get(id);
     if (!peer) return false;
+    const next = epoch != null ? epoch : (peer.epoch || 0) + 1;
     if (tell) {
       if (Date.now() - (rebuiltAt.get(peer.name) || 0) < 45000) return false;
       rebuiltAt.set(peer.name, Date.now());
-      sendRelay(id, { kind: 'rebuild' }); // chega antes da oferta da conexão nova (mesma fila)
+      sendRelay(id, { kind: 'rebuild', e: next }); // chega antes da oferta da conexão nova (mesma fila)
     }
     console.warn(`refazendo a conexão com ${peer.name}${tell ? '' : ' (pedido dele)'}`);
     const keep = { name: peer.name, sharing: peer.sharing, hasAudio: peer.hasAudio, hasCam: peer.hasCam, sourceName: peer.sourceName,
       photo: peer.photo, canRebuild: peer.canRebuild, health: peer.health, mobile: peer.mobile };
     removePeer(id, true);
-    createPeer(id, keep.name);
+    createPeer(id, keep.name, next);
     Object.assign(S.peers.get(id), keep); // o estado dele chega de novo, mas a tela não pisca até lá
     render();
     return true;
@@ -526,6 +604,7 @@
     if (!peer) return;
     clearTimeout(peer.downTimer);
     clearTimeout(peer.desyncTimer);
+    clearTimeout(peer.unstickTimer);
     clearTimeout(peer.dcTimer);
     if (peer.sfuIn) { window.Sfu.unpull(peer.sfuIn.key, peer.sfuIn.pull).catch(() => {}); peer.sfuIn = null; }
     try { peer.pc.close(); } catch {}
@@ -1090,19 +1169,31 @@
       } else if (!on && wakeLock) { const w = wakeLock; wakeLock = null; await w.release(); }
     } catch {} finally { wakeBusy = false; }
   }
+  // voltou para a página, ou a internet voltou: reconecta já se a sala caiu (ou parou de falar) nesse meio-tempo
+  function comeBack() {
+    if (!S.inRoom || S.leaving) return;
+    if (S.checkLink) S.checkLink();
+    if (!S.ws || S.ws.readyState > 1) { clearTimeout(reconnectTimer); reconnectTry = 0; openSocket(true); }
+  }
+  window.addEventListener('online', comeBack);
+  // na janela flutuante do celular (picture-in-picture) a pessoa continua vendo, mesmo com a página escondida
+  const inPip = () => { const v = $('#video'); return document.pictureInPictureElement === v || v.webkitPresentationMode === 'picture-in-picture'; };
+  // iPhone: ao sair da tela cheia o iOS pausa o vídeo, e a imagem ficava parada
+  $('#video').addEventListener('webkitendfullscreen', () => setTimeout(() => { if (S.inRoom && $('#video').srcObject) playMain(); }, 300));
   // app em segundo plano por mais de 20 s: para de receber (não gasta dados à toa); voltou: pede a imagem de novo
   let awayTimer = null;
   document.addEventListener('visibilitychange', () => {
     if (!S.inRoom) return;
     if (document.hidden) {
       clearTimeout(awayTimer);
-      awayTimer = setTimeout(() => { S.away = true; render(); }, 20000);
+      const leave = () => { if (inPip()) { awayTimer = setTimeout(leave, 20000); return; } S.away = true; render(); };
+      awayTimer = setTimeout(leave, 20000);
       return;
     }
     clearTimeout(awayTimer);
     const was = S.away;
     S.away = false;
-    if (!S.ws || S.ws.readyState > 1) { clearTimeout(reconnectTimer); reconnectTry = 0; openSocket(true); }
+    comeBack();
     render();
     if (was && S.focusId) setTimeout(() => { if (S.focusId) sendRelay(S.focusId, { kind: 'need-key' }); }, 600);
     if ($('#video').srcObject) playMain();

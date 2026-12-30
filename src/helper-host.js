@@ -8,7 +8,6 @@ let port = null;
 let proc = null;
 let exe = null;
 let selfPid = 0;
-let buf = Buffer.alloc(0);
 
 let lastBoost = null;
 function sendBoost() { proc.stdin.write(JSON.stringify({ cmd: 'boost', pids: lastBoost, on: true }) + '\n'); }
@@ -24,7 +23,6 @@ function ensure() {
   try { p = spawn(exe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
   catch (e) { post({ t: 'event', msg: { type: 'helper-error', message: e.message } }); return false; }
   proc = p;
-  buf = Buffer.alloc(0);
   const errTail = [];
   let errPart = '';
   p.stderr.on('data', (d) => {
@@ -43,7 +41,9 @@ function ensure() {
     post({ t: 'event', msg: { type: 'helper-error', message: e.message } });
   });
   p.stdin.on('error', () => {});
-  p.stdout.on('data', parse);
+  // cada processo com o seu pedaço pendente: o fim da saída do que caiu, chegando depois de o novo abrir, embaralhava os dois
+  const parse = parser();
+  p.stdout.on('data', (d) => { if (!proc || proc === p) parse(d); });
   if (lastBoost) sendBoost(); // helper novo: reaplica a prioridade de GPU
   // o processo principal acompanha o pid: só instala atualização depois que ele sumir de verdade
   process.parentPort.postMessage({ type: 'helper-pid', pid: p.pid || 0 });
@@ -70,27 +70,30 @@ function stopCaptures() {
   } catch {}
 }
 
-function parse(chunk) {
-  buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-  while (buf.length >= 5) {
-    const len = buf.readUInt32LE(1);
-    if (buf.length < 5 + len) break;
-    const type = buf[0];
-    // cópia própria do pacote (o Buffer pode apontar para um bloco maior)
-    const payload = buf.buffer.slice(buf.byteOffset + 5, buf.byteOffset + 5 + len);
-    buf = buf.subarray(5 + len);
-    if (type === 2) post({ t: 'pcm', d: payload });
-    else if (type === 3) post({ t: 'video', d: payload });
-    else if (type === 4) post({ t: 'sys', d: payload }); // áudio do PC inteiro (para os clipes)
-    else if (type === 5) post({ t: 'video-light', d: payload }); // versão leve da tela (2ª qualidade da direta)
-    else if (type === 1) {
-      try {
-        const msg = JSON.parse(Buffer.from(payload).toString('utf8'));
-        if (msg.type === 'boost') process.parentPort.postMessage({ type: 'boost-result', result: msg.result });
-        post({ t: 'event', msg });
-      } catch {}
+function parser() {
+  let buf = Buffer.alloc(0);
+  return (chunk) => {
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    while (buf.length >= 5) {
+      const len = buf.readUInt32LE(1);
+      if (buf.length < 5 + len) break;
+      const type = buf[0];
+      // cópia própria do pacote (o Buffer pode apontar para um bloco maior)
+      const payload = buf.buffer.slice(buf.byteOffset + 5, buf.byteOffset + 5 + len);
+      buf = buf.subarray(5 + len);
+      if (type === 2) post({ t: 'pcm', d: payload });
+      else if (type === 3) post({ t: 'video', d: payload });
+      else if (type === 4) post({ t: 'sys', d: payload }); // áudio do PC inteiro (para os clipes)
+      else if (type === 5) post({ t: 'video-light', d: payload }); // versão leve da tela (2ª qualidade da direta)
+      else if (type === 1) {
+        try {
+          const msg = JSON.parse(Buffer.from(payload).toString('utf8'));
+          if (msg.type === 'boost') process.parentPort.postMessage({ type: 'boost-result', result: msg.result });
+          post({ t: 'event', msg });
+        } catch {}
+      }
     }
-  }
+  };
 }
 
 function onPortMessage(e) {
